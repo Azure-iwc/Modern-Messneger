@@ -1,0 +1,10 @@
+# Не отдавать на хостинг служебные и локальные файлы
+legacy-static-demo
+.office-verify
+.multitool
+.data
+tests
+README.md
+*.md
+.env
+.env.*

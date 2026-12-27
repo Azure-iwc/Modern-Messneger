@@ -1,0 +1,18 @@
+# Конфигурация деплоя на Render (Blueprint). Бесплатный тариф: web-сервис засыпает через 15 минут без запросов
+# и сам просыпается от первого входа (750 часов инстанса в месяц — хватает на круглосуточную работу).
+# База данных — внешняя PostgreSQL (например, Neon Free): значение DATABASE_URL задаётся в панели Render.
+services:
+  - type: web
+    name: modern-messenger
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false

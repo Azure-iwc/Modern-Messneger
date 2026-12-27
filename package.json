@@ -1,0 +1,23 @@
+{
+  "name": "modern-messenger",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Modern messenger — мессенджер в стиле Windows 8.0 с регистрацией и реальными пользователями",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4"
+  }
+}

@@ -1,0 +1,112 @@
+-- Modern messenger: схема базы данных (PostgreSQL). Повторный запуск безопасен.
+
+create table if not exists users (
+  id bigint generated always as identity primary key,
+  username text not null,
+  username_lc text not null unique,
+  display_name text not null,
+  password_hash text not null,
+  color text not null default '#1BA1E2',
+  created_at timestamptz not null default now(),
+  last_seen_at timestamptz not null default now()
+);
+
+-- Загруженные аватарки (JPG/PNG/WebP до 512 КБ). Хранятся в базе, раздаются по /api/avatars/:id
+create table if not exists avatars (
+  id bigint generated always as identity primary key,
+  mime text not null,
+  data bytea not null,
+  size integer not null,
+  created_at timestamptz not null default now()
+);
+
+alter table users add column if not exists avatar_id bigint references avatars(id) on delete set null;
+
+create table if not exists sessions (
+  token_hash text primary key,
+  user_id bigint not null references users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+create index if not exists sessions_user_idx on sessions(user_id);
+create index if not exists sessions_expires_idx on sessions(expires_at);
+
+create table if not exists chats (
+  id bigint generated always as identity primary key,
+  kind text not null check (kind in ('direct', 'group')),
+  title text,
+  dm_key text unique,
+  created_by bigint references users(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists chat_members (
+  chat_id bigint not null references chats(id) on delete cascade,
+  user_id bigint not null references users(id) on delete cascade,
+  joined_at timestamptz not null default now(),
+  last_read_message_id bigint not null default 0,
+  primary key (chat_id, user_id)
+);
+create index if not exists chat_members_user_idx on chat_members(user_id);
+
+create table if not exists messages (
+  id bigint generated always as identity primary key,
+  chat_id bigint not null references chats(id) on delete cascade,
+  sender_id bigint not null references users(id) on delete cascade,
+  text text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists messages_chat_id_idx on messages(chat_id, id);
+
+-- Каналы: публикует только владелец, подписчики читают
+create table if not exists channels (
+  id bigint generated always as identity primary key,
+  title text not null,
+  description text not null default '',
+  color text not null,
+  avatar_id bigint references avatars(id) on delete set null,
+  owner_id bigint not null references users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists channel_subscribers (
+  channel_id bigint not null references channels(id) on delete cascade,
+  user_id bigint not null references users(id) on delete cascade,
+  joined_at timestamptz not null default now(),
+  last_read_message_id bigint not null default 0,
+  primary key (channel_id, user_id)
+);
+create index if not exists channel_subscribers_user_idx on channel_subscribers(user_id);
+
+create table if not exists channel_messages (
+  id bigint generated always as identity primary key,
+  channel_id bigint not null references channels(id) on delete cascade,
+  sender_id bigint not null references users(id) on delete cascade,
+  text text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists channel_messages_channel_idx on channel_messages(channel_id, id);
+
+-- Сообщества: объединяют несколько групповых чатов; владелец добавляет участников и создаёт чаты
+create table if not exists communities (
+  id bigint generated always as identity primary key,
+  title text not null,
+  description text not null default '',
+  color text not null,
+  avatar_id bigint references avatars(id) on delete set null,
+  owner_id bigint not null references users(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists community_members (
+  community_id bigint not null references communities(id) on delete cascade,
+  user_id bigint not null references users(id) on delete cascade,
+  role text not null default 'member' check (role in ('owner', 'admin', 'member')),
+  joined_at timestamptz not null default now(),
+  primary key (community_id, user_id)
+);
+create index if not exists community_members_user_idx on community_members(user_id);
+
+alter table chats add column if not exists avatar_id bigint references avatars(id) on delete set null;
+alter table chats add column if not exists community_id bigint references communities(id) on delete set null;
+create index if not exists chats_community_idx on chats(community_id);

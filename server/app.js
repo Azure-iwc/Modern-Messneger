@@ -1,0 +1,687 @@
+'use strict';
+// HTTP API Modern messenger: регистрация, вход, профиль, люди, чаты, сообщения, поиск.
+// Статика (public/) раздаётся этим же сервером.
+
+const path = require('node:path');
+const express = require('express');
+const auth = require('./auth');
+const { COLORS } = require('./repo');
+
+const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
+const MAX_MESSAGE = 4000;
+const MAX_TITLE = 60;
+const MAX_DESCRIPTION = 300;
+const MAX_AVATAR = 512 * 1024; // 512 КБ
+
+function toId(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function normUsername(v) {
+  return typeof v === 'string' ? v.trim().toLowerCase().replace(/^[#@]+/, '') : '';
+}
+
+function pickColor(value) {
+  const c = typeof value === 'string' ? value.toUpperCase() : '';
+  return COLORS.includes(c) ? c : COLORS[Math.floor(Math.random() * COLORS.length)];
+}
+
+// Определяем тип изображения по сигнатуре файла, а не по заголовку Content-Type.
+function detectImageMime(buf) {
+  if (!buf || !buf.length) return null;
+  if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 && buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) return 'image/png';
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+function readImage(req) {
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || !buf.length) return { status: 400, code: 'validation', message: 'Прикрепите изображение (JPG, PNG или WebP).', field: 'file' };
+  if (buf.length > MAX_AVATAR) return { status: 413, code: 'too_large', message: 'Аватар больше 512 КБ — уменьшите изображение.', field: 'file' };
+  const mime = detectImageMime(buf);
+  if (!mime) return { status: 415, code: 'bad_image', message: 'Поддерживаются только JPG, PNG и WebP.', field: 'file' };
+  return { buf, mime };
+}
+
+function validateRegistration(body) {
+  const errors = {};
+  const username = normUsername(body.username);
+  if (!USERNAME_RE.test(username)) errors.username = 'Логин: от 3 до 20 символов — латинские буквы, цифры и подчёркивание. Другие увидят его как #логин.';
+  const displayName = typeof body.displayName === 'string' ? body.displayName.trim().replace(/\s+/g, ' ') : '';
+  if (displayName.length < 1 || displayName.length > 40) errors.displayName = 'Имя: от 1 до 40 символов.';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (password.length < 8) errors.password = 'Пароль: не короче 8 символов.';
+  else if (password.length > 200) errors.password = 'Пароль: не длиннее 200 символов.';
+  return { username, displayName, password, errors };
+}
+
+function makeLimiter({ windowMs, max }) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const ip = String(req.headers['x-real-ip'] || req.ip || (req.socket && req.socket.remoteAddress) || 'unknown');
+    const now = Date.now();
+    let e = hits.get(ip);
+    if (!e || e.resetAt <= now) {
+      e = { count: 0, resetAt: now + windowMs };
+      hits.set(ip, e);
+      if (hits.size > 5000) hits.forEach((v, k) => { if (v.resetAt <= now) hits.delete(k); });
+    }
+    e.count++;
+    if (e.count > max) {
+      res.setHeader('Retry-After', String(Math.ceil((e.resetAt - now) / 1000)));
+      return res.status(429).json({ error: { code: 'rate_limited', message: 'Слишком много попыток. Подождите несколько минут и попробуйте снова.' } });
+    }
+    next();
+  };
+}
+
+function createApp({ db, repo, hub }) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  const publicDir = path.join(__dirname, '..', 'public');
+  const api = express.Router();
+  const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+  const fail = (res, status, code, message, field) => res.status(status).json({ error: field ? { code, message, field } : { code, message } });
+  const publicUser = (row) => repo.toUser(row);
+  const authLimiter = makeLimiter({ windowMs: 5 * 60 * 1000, max: 40 });
+  const rawUpload = express.raw({ type: () => true, limit: MAX_AVATAR + 1024 });
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    next();
+  });
+
+  app.get('/healthz', ah(async (req, res) => {
+    await db.query('select 1');
+    res.json({ ok: true });
+  }));
+
+  api.use(express.json({ limit: '32kb' }));
+  api.use(auth.attachUser(db));
+
+  /* ---------- Аккаунт ---------- */
+  api.post('/register', authLimiter, ah(async (req, res) => {
+    const v = validateRegistration(req.body || {});
+    const keys = Object.keys(v.errors);
+    if (keys.length) {
+      return res.status(400).json({ error: { code: 'validation', message: v.errors[keys[0]], field: keys[0], fields: v.errors } });
+    }
+    const passwordHash = await auth.hashPassword(v.password);
+    let row;
+    try {
+      row = await repo.createUser({ username: v.username, usernameLc: v.username, displayName: v.displayName, passwordHash });
+    } catch (err) {
+      if (err && err.code === '23505') return fail(res, 409, 'username_taken', 'Этот логин уже занят. Придумайте другой.', 'username');
+      throw err;
+    }
+    const token = await auth.createSession(db, row.id);
+    auth.setSessionCookie(req, res, token);
+    res.status(201).json({ user: publicUser(row) });
+  }));
+
+  api.post('/login', authLimiter, ah(async (req, res) => {
+    const body = req.body || {};
+    const username = normUsername(body.username);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!username) return fail(res, 400, 'validation', 'Введите логин.', 'username');
+    if (!password) return fail(res, 400, 'validation', 'Введите пароль.', 'password');
+    const row = await repo.findByUsername(username);
+    const ok = row ? await auth.verifyPassword(password, row.password_hash) : false;
+    if (!ok) return fail(res, 401, 'bad_credentials', 'Неверный логин или пароль.');
+    const token = await auth.createSession(db, row.id);
+    auth.setSessionCookie(req, res, token);
+    res.json({ user: publicUser(row) });
+  }));
+
+  api.post('/logout', ah(async (req, res) => {
+    if (req.sessionToken) await auth.destroySession(db, req.sessionToken);
+    auth.clearSessionCookie(req, res);
+    res.json({ ok: true });
+  }));
+
+  api.get('/me', auth.requireAuth, (req, res) => {
+    res.json({ user: publicUser(req.user) });
+  });
+
+  api.patch('/me', auth.requireAuth, ah(async (req, res) => {
+    const body = req.body || {};
+    const patch = {};
+    if (body.displayName !== undefined) {
+      const dn = typeof body.displayName === 'string' ? body.displayName.trim().replace(/\s+/g, ' ') : '';
+      if (dn.length < 1 || dn.length > 40) return fail(res, 400, 'validation', 'Имя: от 1 до 40 символов.', 'displayName');
+      patch.displayName = dn;
+    }
+    if (body.color !== undefined) {
+      const color = typeof body.color === 'string' ? body.color.toUpperCase() : '';
+      if (!COLORS.includes(color)) return fail(res, 400, 'validation', 'Неизвестный цвет.', 'color');
+      patch.color = color;
+    }
+    if (!Object.keys(patch).length) return fail(res, 400, 'validation', 'Нечего сохранять.');
+    const row = await repo.updateProfile(req.user.id, patch);
+    const user = publicUser(row);
+    hub.broadcastAll({ type: 'profile:update', user });
+    res.json({ user });
+  }));
+
+  /* ---------- Люди ---------- */
+  api.get('/users', auth.requireAuth, ah(async (req, res) => {
+    const search = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 50) : '';
+    const users = await repo.listUsers(req.user.id, search);
+    const total = await repo.countUsers();
+    res.json({ users, total });
+  }));
+
+  /* ---------- Чаты ---------- */
+  async function pushChatToMembers(chatId, type) {
+    const ids = await repo.memberIds(chatId);
+    for (const uid of ids) {
+      const chat = await repo.chatPayloadFor(chatId, uid);
+      if (chat) hub.broadcastToUsers([uid], { type, chat });
+    }
+  }
+
+  api.get('/chats', auth.requireAuth, ah(async (req, res) => {
+    res.json({ chats: await repo.chatsForUser(req.user.id) });
+  }));
+
+  api.post('/chats/direct', auth.requireAuth, ah(async (req, res) => {
+    const userId = toId((req.body || {}).userId);
+    if (!userId) return fail(res, 400, 'validation', 'Не указан пользователь.');
+    if (userId === req.user.id) return fail(res, 400, 'validation', 'Нельзя начать чат с самим собой.');
+    const target = await repo.getUserById(userId);
+    if (!target) return fail(res, 404, 'user_not_found', 'Пользователь не найден.');
+    const { chatId, created } = await repo.createDirectChat(req.user.id, userId);
+    if (created) await pushChatToMembers(chatId, 'chat:new');
+    const chat = await repo.chatPayloadFor(chatId, req.user.id);
+    res.status(created ? 201 : 200).json({ chat, created });
+  }));
+
+  api.post('/chats/group', auth.requireAuth, ah(async (req, res) => {
+    const body = req.body || {};
+    const title = typeof body.title === 'string' ? body.title.trim().replace(/\s+/g, ' ') : '';
+    if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название группы: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+    const rawIds = Array.isArray(body.memberIds) ? body.memberIds : [];
+    const ids = Array.from(new Set(rawIds.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n !== req.user.id)));
+    if (ids.length < 1) return fail(res, 400, 'validation', 'Выберите хотя бы одного участника.', 'memberIds');
+    if (ids.length > 50) return fail(res, 400, 'validation', 'В группе может быть не больше 50 участников.', 'memberIds');
+    const existing = await repo.existingUserIds(ids);
+    if (existing.length !== ids.length) return fail(res, 400, 'validation', 'Один из выбранных пользователей не найден.', 'memberIds');
+    const chatId = await repo.createGroupChat(req.user.id, title, ids);
+    await pushChatToMembers(chatId, 'chat:new');
+    const chat = await repo.chatPayloadFor(chatId, req.user.id);
+    res.status(201).json({ chat });
+  }));
+
+  api.post('/chats/:id/leave', auth.requireAuth, ah(async (req, res) => {
+    const chatId = toId(req.params.id);
+    if (!chatId) return fail(res, 404, 'not_found', 'Чат не найден.');
+    const r = await repo.leaveGroup(chatId, req.user.id);
+    if (!r.ok) {
+      if (r.reason === 'not_group') return fail(res, 400, 'not_group', 'Выйти можно только из группового чата.');
+      return fail(res, 404, 'not_found', 'Чат не найден.');
+    }
+    hub.broadcastToUsers([req.user.id], { type: 'chat:removed', chatId });
+    const ids = await repo.memberIds(chatId);
+    for (const uid of ids) {
+      const chat = await repo.chatPayloadFor(chatId, uid);
+      if (chat) hub.broadcastToUsers([uid], { type: 'chat:update', chat });
+    }
+    res.json({ ok: true });
+  }));
+
+  /* ---------- Сообщения ---------- */
+  api.get('/chats/:id/messages', auth.requireAuth, ah(async (req, res) => {
+    const chatId = toId(req.params.id);
+    if (!chatId || !(await repo.isMember(db, chatId, req.user.id))) return fail(res, 404, 'not_found', 'Чат не найден.');
+    const q = req.query || {};
+    const result = await repo.listMessages(chatId, {
+      before: toId(q.before), after: toId(q.after), around: toId(q.around), limit: toId(q.limit) || 50
+    });
+    res.json(result);
+  }));
+
+  api.post('/chats/:id/messages', auth.requireAuth, ah(async (req, res) => {
+    const chatId = toId(req.params.id);
+    if (!chatId || !(await repo.isMember(db, chatId, req.user.id))) return fail(res, 404, 'not_found', 'Чат не найден.');
+    const raw = (req.body || {}).text;
+    const text = typeof raw === 'string' ? raw.replace(/\r\n/g, '\n').trim() : '';
+    if (!text) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
+    if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинное сообщение — до ' + MAX_MESSAGE + ' символов.', 'text');
+    const message = await repo.insertMessage(chatId, req.user.id, text);
+    const ids = await repo.memberIds(chatId);
+    for (const uid of ids) {
+      const chat = await repo.chatPayloadFor(chatId, uid);
+      hub.broadcastToUsers([uid], { type: 'message:new', chatId, message, chat });
+    }
+    const chat = await repo.chatPayloadFor(chatId, req.user.id);
+    res.status(201).json({ message, chat });
+  }));
+
+  api.post('/chats/:id/read', auth.requireAuth, ah(async (req, res) => {
+    const chatId = toId(req.params.id);
+    if (!chatId || !(await repo.isMember(db, chatId, req.user.id))) return fail(res, 404, 'not_found', 'Чат не найден.');
+    const rawId = (req.body || {}).messageId;
+    const mid = toId(rawId);
+    const lastReadMessageId = await repo.markRead(chatId, req.user.id, mid);
+    const ids = await repo.memberIds(chatId);
+    hub.broadcastToUsers(ids, { type: 'message:read', chatId, userId: req.user.id, lastReadMessageId });
+    res.json({ lastReadMessageId });
+  }));
+
+  /* ---------- Аватарки ---------- */
+  api.get('/avatars/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const av = id ? await repo.getAvatar(id) : null;
+    if (!av) return fail(res, 404, 'not_found', 'Изображение не найдено.');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.type(av.mime);
+    res.send(av.data);
+  }));
+
+  api.post('/me/avatar', auth.requireAuth, rawUpload, ah(async (req, res) => {
+    const img = readImage(req); if (img.status) return fail(res, img.status, img.code, img.message, img.field);
+    const newId = await repo.createAvatar(img.mime, img.buf);
+    const oldId = req.user.avatar_id || null;
+    const row = await repo.updateProfile(req.user.id, { avatarId: newId });
+    await repo.deleteAvatarIfUnused(oldId);
+    const user = publicUser(row);
+    hub.broadcastAll({ type: 'profile:update', user });
+    res.status(201).json({ user });
+  }));
+
+  api.delete('/me/avatar', auth.requireAuth, ah(async (req, res) => {
+    const oldId = req.user.avatar_id || null;
+    const row = await repo.updateProfile(req.user.id, { avatarId: null });
+    await repo.deleteAvatarIfUnused(oldId);
+    const user = publicUser(row);
+    hub.broadcastAll({ type: 'profile:update', user });
+    res.json({ user });
+  }));
+
+  /* ---------- Аватарки чатов, каналов и сообществ ---------- */
+  async function chatAvatarRoute(req, res, remove) {
+    const chatId = toId(req.params.id);
+    if (!chatId || !(await repo.isMember(db, chatId, req.user.id))) return fail(res, 404, 'not_found', 'Чат не найден.');
+    const row = (await db.query('select kind, avatar_id::int as avatar_id from chats where id = $1', [chatId])).rows[0];
+    if (!row) return fail(res, 404, 'not_found', 'Чат не найден.');
+    if (row.kind !== 'group') return fail(res, 400, 'not_group_avatar', 'Фото можно менять только у групповых чатов: у личного чата фото берётся из профиля собеседника.');
+    let newId = null;
+    if (!remove) {
+      const img = readImage(req); if (img.status) return fail(res, img.status, img.code, img.message, img.field);
+      newId = await repo.createAvatar(img.mime, img.buf);
+    }
+    await db.query('update chats set avatar_id = $2 where id = $1', [chatId, newId]);
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    await pushChatToMembers(chatId, 'chat:update');
+    const chat = await repo.chatPayloadFor(chatId, req.user.id);
+    res.status(remove ? 200 : 201).json({ chat });
+  }
+  api.post('/chats/:id/avatar', auth.requireAuth, rawUpload, ah(async (req, res) => { await chatAvatarRoute(req, res, false); }));
+  api.delete('/chats/:id/avatar', auth.requireAuth, ah(async (req, res) => { await chatAvatarRoute(req, res, true); }));
+
+  async function broadcastChannelToSubscribers(channelId, type) {
+    const subs = await repo.channelSubscriberIds(channelId);
+    for (const uid of subs) {
+      const channel = await repo.getChannelPayload(channelId, uid);
+      if (channel) hub.broadcastToUsers([uid], { type, channel });
+    }
+    return subs;
+  }
+
+  /* ---------- Каналы ---------- */
+  api.get('/channels', auth.requireAuth, ah(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 60) : '';
+    const all = await repo.listChannels(req.user.id, {});
+    const channels = q ? await repo.listChannels(req.user.id, { q }) : all;
+    res.json({ channels, total: all.length });
+  }));
+
+  api.post('/channels', auth.requireAuth, ah(async (req, res) => {
+    const b = req.body || {};
+    const title = typeof b.title === 'string' ? b.title.trim().replace(/\s+/g, ' ') : '';
+    if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название канала: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+    const description = typeof b.description === 'string' ? b.description.trim() : '';
+    if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание канала: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
+    const id = await repo.createChannel(req.user.id, { title, description, color: pickColor(b.color) });
+    const channel = await repo.getChannelPayload(id, req.user.id);
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.status(201).json({ channel });
+  }));
+
+  api.get('/channels/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const channel = id ? await repo.getChannelPayload(id, req.user.id) : null;
+    if (!channel) return fail(res, 404, 'not_found', 'Канал не найден.');
+    res.json({ channel });
+  }));
+
+  api.post('/channels/:id/subscribe', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    if (!id || !(await repo.getChannelRow(id))) return fail(res, 404, 'not_found', 'Канал не найден.');
+    await repo.subscribeChannel(id, req.user.id);
+    const channel = await repo.getChannelPayload(id, req.user.id);
+    hub.broadcastToUsers([req.user.id], { type: 'channel:update', channel });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ channel });
+  }));
+
+  api.post('/channels/:id/unsubscribe', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getChannelRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (row.owner_id === req.user.id) return fail(res, 400, 'owner_cannot_leave', 'Вы владелец канала — отписаться нельзя. Канал можно удалить.');
+    await repo.unsubscribeChannel(id, req.user.id);
+    const channel = await repo.getChannelPayload(id, req.user.id);
+    hub.broadcastToUsers([req.user.id], { type: 'channel:update', channel });
+    res.json({ channel });
+  }));
+
+  api.delete('/channels/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getChannelRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Удалить канал может только его владелец.');
+    const subs = await repo.channelSubscriberIds(id);
+    await db.query('delete from channels where id = $1', [id]);
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    hub.broadcastToUsers(subs, { type: 'channel:removed', channelId: id });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  api.get('/channels/:id/messages', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    if (!id || !(await repo.getChannelRow(id))) return fail(res, 404, 'not_found', 'Канал не найден.');
+    const q = req.query || {};
+    res.json(await repo.listChannelMessages(id, { before: toId(q.before), after: toId(q.after), limit: toId(q.limit) || 50 }));
+  }));
+
+  api.post('/channels/:id/messages', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getChannelRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Публиковать в канале может только владелец.');
+    const raw = (req.body || {}).text;
+    const text = typeof raw === 'string' ? raw.replace(/\r\n/g, '\n').trim() : '';
+    if (!text) return fail(res, 400, 'validation', 'Пост не может быть пустым.', 'text');
+    if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинный пост — до ' + MAX_MESSAGE + ' символов.', 'text');
+    const message = await repo.insertChannelMessage(id, req.user.id, text);
+    const subs = await repo.channelSubscriberIds(id);
+    for (const uid of new Set(subs)) {
+      const channel = await repo.getChannelPayload(id, uid);
+      if (channel) hub.broadcastToUsers([uid], { type: 'channel:message', channelId: id, message, channel });
+    }
+    const channel = await repo.getChannelPayload(id, req.user.id);
+    res.status(201).json({ message, channel });
+  }));
+
+  api.post('/channels/:id/read', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const cur = id ? await repo.getChannelPayload(id, req.user.id) : null;
+    if (!cur) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (!cur.subscribed) return fail(res, 409, 'not_subscribed', 'Сначала подпишитесь на канал.');
+    const lastReadMessageId = await repo.markChannelRead(id, req.user.id, toId((req.body || {}).messageId));
+    const channel = await repo.getChannelPayload(id, req.user.id);
+    hub.broadcastToUsers([req.user.id], { type: 'channel:update', channel });
+    res.json({ lastReadMessageId, channel });
+  }));
+
+  async function channelAvatarRoute(req, res, remove) {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getChannelRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Менять аватар канала может только владелец.');
+    let newId = null;
+    if (!remove) {
+      const img = readImage(req); if (img.status) return fail(res, img.status, img.code, img.message, img.field);
+      newId = await repo.createAvatar(img.mime, img.buf);
+    }
+    await repo.updateChannel(id, { avatarId: newId });
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    await broadcastChannelToSubscribers(id, 'channel:update');
+    res.status(remove ? 200 : 201).json({ channel: await repo.getChannelPayload(id, req.user.id) });
+  }
+  api.post('/channels/:id/avatar', auth.requireAuth, rawUpload, ah(async (req, res) => { await channelAvatarRoute(req, res, false); }));
+  api.delete('/channels/:id/avatar', auth.requireAuth, ah(async (req, res) => { await channelAvatarRoute(req, res, true); }));
+
+  /* ---------- Сообщества ---------- */
+  async function pushCommunityToMembers(communityId) {
+    const ids = await repo.communityMemberIds(communityId);
+    for (const uid of ids) {
+      const community = await repo.getCommunityPayload(communityId, uid);
+      if (community) hub.broadcastToUsers([uid], { type: 'community:update', community });
+    }
+    return ids;
+  }
+  async function broadcastChatToAllMembers(chatId, type) {
+    const ids = await repo.memberIds(chatId);
+    for (const uid of ids) {
+      const chat = await repo.chatPayloadFor(chatId, uid);
+      if (chat) hub.broadcastToUsers([uid], { type, chat });
+    }
+  }
+  async function communityChatIds(communityId) {
+    return (await db.query('select id::int as id from chats where community_id = $1 order by id', [communityId])).rows.map((r) => r.id);
+  }
+
+  api.get('/communities', auth.requireAuth, ah(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 60) : '';
+    const all = await repo.listCommunities(req.user.id, {});
+    const communities = q ? await repo.listCommunities(req.user.id, { q }) : all;
+    res.json({ communities, total: all.length });
+  }));
+
+  api.post('/communities', auth.requireAuth, ah(async (req, res) => {
+    const b = req.body || {};
+    const title = typeof b.title === 'string' ? b.title.trim().replace(/\s+/g, ' ') : '';
+    if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название сообщества: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+    const description = typeof b.description === 'string' ? b.description.trim() : '';
+    if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание сообщества: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
+    const rawIds = Array.isArray(b.memberIds) ? b.memberIds : [];
+    const ids = Array.from(new Set(rawIds.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n !== req.user.id)));
+    if (ids.length > 50) return fail(res, 400, 'validation', 'На старте в сообществе может быть не больше 50 участников.', 'memberIds');
+    if (ids.length) {
+      const existing = await repo.existingUserIds(ids);
+      if (existing.length !== ids.length) return fail(res, 400, 'validation', 'Один из выбранных пользователей не найден.', 'memberIds');
+    }
+    const communityId = await repo.createCommunity(req.user.id, { title, description, color: pickColor(b.color) });
+    for (const uid of ids) await repo.joinCommunity(communityId, uid);
+    const chatId = await repo.createCommunityChat(communityId, req.user.id, 'Общий чат', [req.user.id].concat(ids));
+    await pushChatToMembers(chatId, 'chat:new');
+    await pushCommunityToMembers(communityId);
+    hub.broadcastAll({ type: 'catalog:update' });
+    const community = await repo.getCommunityPayload(communityId, req.user.id);
+    if (community && community.isMember) community.members = await repo.listCommunityMembers(communityId);
+    res.status(201).json({ community, chatId });
+  }));
+
+  api.get('/communities/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    if (!id) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    const community = await repo.getCommunityPayload(id, req.user.id);
+    if (!community) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (community.isMember) {
+      community.members = await repo.listCommunityMembers(id);
+      community.chats = await communityChatIds(id).then(async (chatIds) => {
+        const my = await repo.chatsForUser(req.user.id);
+        return my.filter((c) => c.communityId === id);
+      });
+    }
+    res.json({ community });
+  }));
+
+  api.post('/communities/:id/join', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const cur = id ? await repo.getCommunityPayload(id, req.user.id) : null;
+    if (!cur) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (!cur.isMember) {
+      await repo.joinCommunity(id, req.user.id);
+      const chatIds = await communityChatIds(id);
+      for (const chatId of chatIds) {
+        await db.query('insert into chat_members (chat_id, user_id) values ($1, $2) on conflict do nothing', [chatId, req.user.id]);
+        const chat = await repo.chatPayloadFor(chatId, req.user.id);
+        if (chat) hub.broadcastToUsers([req.user.id], { type: 'chat:new', chat });
+        await broadcastChatToAllMembers(chatId, 'chat:update');
+      }
+      await pushCommunityToMembers(id);
+      hub.broadcastAll({ type: 'catalog:update' });
+    }
+    const community = await repo.getCommunityPayload(id, req.user.id);
+    if (community && community.isMember) community.members = await repo.listCommunityMembers(id);
+    res.json({ community });
+  }));
+
+  api.post('/communities/:id/leave', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getCommunityRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    const role = await repo.communityRole(id, req.user.id);
+    if (!role) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (role === 'owner') return fail(res, 400, 'owner_cannot_leave', 'Вы владелец сообщества — покинуть его нельзя. Сообщество можно удалить.');
+    const chatIds = await communityChatIds(id);
+    await repo.removeCommunityMember(id, req.user.id);
+    for (const chatId of chatIds) {
+      hub.broadcastToUsers([req.user.id], { type: 'chat:removed', chatId });
+      await broadcastChatToAllMembers(chatId, 'chat:update');
+    }
+    await pushCommunityToMembers(id);
+    hub.broadcastToUsers([req.user.id], { type: 'community:removed', communityId: id });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  api.post('/communities/:id/members', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getCommunityRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Добавлять участников может только владелец сообщества.');
+    const rawIds = Array.isArray((req.body || {}).userIds) ? req.body.userIds : [];
+    const ids = Array.from(new Set(rawIds.map(Number).filter((n) => Number.isInteger(n) && n > 0 && n !== req.user.id)));
+    if (!ids.length) return fail(res, 400, 'validation', 'Выберите хотя бы одного пользователя.', 'userIds');
+    if (ids.length > 50) return fail(res, 400, 'validation', 'За раз можно добавить не больше 50 участников.', 'userIds');
+    const existing = await repo.existingUserIds(ids);
+    if (existing.length !== ids.length) return fail(res, 400, 'validation', 'Один из выбранных пользователей не найден.', 'userIds');
+    const curIds = new Set(await repo.communityMemberIds(id));
+    const chatIds = await communityChatIds(id);
+    const added = [];
+    for (const uid of ids) {
+      if (curIds.has(uid)) continue;
+      await repo.joinCommunity(id, uid);
+      added.push(uid);
+      for (const chatId of chatIds) {
+        await db.query('insert into chat_members (chat_id, user_id) values ($1, $2) on conflict do nothing', [chatId, uid]);
+        const chat = await repo.chatPayloadFor(chatId, uid);
+        if (chat) hub.broadcastToUsers([uid], { type: 'chat:new', chat });
+      }
+    }
+    if (added.length) {
+      for (const chatId of chatIds) await broadcastChatToAllMembers(chatId, 'chat:update');
+      await pushCommunityToMembers(id);
+      hub.broadcastAll({ type: 'catalog:update' });
+    }
+    const community = await repo.getCommunityPayload(id, req.user.id);
+    if (community && community.isMember) community.members = await repo.listCommunityMembers(id);
+    res.json({ community, added: added.length });
+  }));
+
+  api.post('/communities/:id/chats', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getCommunityRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Создавать чаты в сообществе может только владелец.');
+    const title = typeof (req.body || {}).title === 'string' ? req.body.title.trim().replace(/\s+/g, ' ') : '';
+    if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название чата: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+    const memberIdsList = await repo.communityMemberIds(id);
+    const chatId = await repo.createCommunityChat(id, req.user.id, title, memberIdsList);
+    await pushChatToMembers(chatId, 'chat:new');
+    await pushCommunityToMembers(id);
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.status(201).json({ chat: await repo.chatPayloadFor(chatId, req.user.id), chatId });
+  }));
+
+  api.delete('/communities/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getCommunityRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Удалить сообщество может только владелец.');
+    const memberIdsList = await repo.communityMemberIds(id);
+    const chatIds = await communityChatIds(id);
+    await db.query('update chats set community_id = null where community_id = $1', [id]);
+    await db.query('delete from communities where id = $1', [id]);
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    for (const chatId of chatIds) await broadcastChatToAllMembers(chatId, 'chat:update');
+    hub.broadcastToUsers(memberIdsList, { type: 'community:removed', communityId: id });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  async function communityAvatarRoute(req, res, remove) {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getCommunityRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Менять аватар сообщества может только владелец.');
+    let newId = null;
+    if (!remove) {
+      const img = readImage(req); if (img.status) return fail(res, img.status, img.code, img.message, img.field);
+      newId = await repo.createAvatar(img.mime, img.buf);
+    }
+    await repo.updateCommunity(id, { avatarId: newId });
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    await pushCommunityToMembers(id);
+    res.status(remove ? 200 : 201).json({ community: await repo.getCommunityPayload(id, req.user.id) });
+  }
+  api.post('/communities/:id/avatar', auth.requireAuth, rawUpload, ah(async (req, res) => { await communityAvatarRoute(req, res, false); }));
+  api.delete('/communities/:id/avatar', auth.requireAuth, ah(async (req, res) => { await communityAvatarRoute(req, res, true); }));
+
+  /* ---------- Поиск ---------- */
+  api.get('/search', auth.requireAuth, ah(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 60) : '';
+    res.json(await repo.searchAll(req.user.id, q));
+  }));
+
+  api.use((req, res) => fail(res, 404, 'not_found', 'Не найдено'));
+  app.use('/api', api);
+
+  /* ---------- Статика ---------- */
+  app.use(express.static(publicDir, {
+    index: false,
+    etag: true,
+    setHeaders(res, filePath) {
+      // Без долгого кеша: после деплоя браузер сразу получает новые app.js и styles.css (ETag → 304, если не менялись).
+      res.setHeader('Cache-Control', 'no-cache');
+    }
+  }));
+  app.get('/', (req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(publicDir, 'index.html'));
+  });
+  app.get(/^(?!\/api(?:\/|$)|\/ws$).*/, (req, res, next) => {
+    if (path.extname(req.path)) return next();
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(path.join(publicDir, 'index.html'));
+  });
+
+  app.use((req, res) => {
+    res.status(404).type('text/plain; charset=utf-8').send('404 — страница не найдена');
+  });
+
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err && err.type === 'entity.too.large') return fail(res, 413, 'too_large', 'Слишком большой запрос. Аватар — до 512 КБ, остальные запросы — до 32 КБ.');
+    if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400))) return fail(res, 400, 'bad_json', 'Некорректный JSON в запросе.');
+    if (err && err.status && err.status < 500) return fail(res, err.status, err.code || 'bad_request', err.message);
+    console.error('[http]', (err && err.stack) || err);
+    fail(res, 500, 'internal', 'Внутренняя ошибка сервера. Попробуйте ещё раз.');
+  });
+
+  return app;
+}
+
+module.exports = { createApp };

@@ -1,0 +1,637 @@
+'use strict';
+// Доступ к данным: пользователи, чаты, сообщения, каналы, сообщества, аватарки, поиск.
+
+const COLORS = ['#1BA1E2', '#00ABA9', '#008A00', '#60A917', '#A4C400', '#0050EF', '#6A00FF', '#AA00FF', '#F472D0', '#D80073', '#A20025', '#E51400', '#FA6800', '#F0A30A', '#E3C800', '#825A2C', '#6D8764', '#647687', '#76608A', '#87794E'];
+const USERNAME_SRC = '[a-z0-9_]{3,20}';
+
+function iso(v) { return v instanceof Date ? v.toISOString() : new Date(v).toISOString(); }
+function escapeLike(s) { return String(s).toLowerCase().replace(/[\\%_]/g, '\\$&'); }
+function normUsername(u) { return String(u || '').trim().toLowerCase().replace(/^[#@]+/, ''); }
+function avatarUrl(id) { return id ? '/api/avatars/' + id : null; }
+function colorForId(id) { return COLORS[id % COLORS.length]; }
+
+function createRepo(db) {
+  let isOnline = () => false;
+
+  function toUser(row) {
+    return {
+      id: row.id, username: row.username, displayName: row.display_name, color: row.color,
+      avatarUrl: avatarUrl(row.avatar_id),
+      createdAt: iso(row.created_at), lastSeenAt: iso(row.last_seen_at)
+    };
+  }
+
+  function toMessage(row) {
+    return {
+      id: row.id, chatId: row.chat_id, senderId: row.sender_id, text: row.text, createdAt: iso(row.created_at),
+      sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id) }
+    };
+  }
+
+  /* ---------- Пользователи ---------- */
+  async function createUser({ username, usernameLc, displayName, passwordHash }) {
+    return db.tx(async (q) => {
+      const ins = await q.query(
+        'insert into users (username, username_lc, display_name, password_hash) values ($1, $2, $3, $4) returning id::int as id',
+        [username, usernameLc, displayName, passwordHash]);
+      const id = ins.rows[0].id;
+      const upd = await q.query(
+        'update users set color = $2 where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, created_at, last_seen_at',
+        [id, COLORS[id % COLORS.length]]);
+      return upd.rows[0];
+    });
+  }
+
+  async function findByUsername(usernameLc) {
+    const r = await db.query(
+      'select id::int as id, username, display_name, color, avatar_id::int as avatar_id, password_hash, created_at, last_seen_at from users where username_lc = $1',
+      [usernameLc]);
+    return r.rows[0] || null;
+  }
+
+  async function getUserById(id) {
+    const r = await db.query('select id::int as id, username, display_name, color, avatar_id::int as avatar_id, created_at, last_seen_at from users where id = $1', [id]);
+    return r.rows[0] || null;
+  }
+
+  async function existingUserIds(ids) {
+    if (!ids.length) return [];
+    const r = await db.query('select id::int as id from users where id = any($1::int[])', [ids]);
+    return r.rows.map((x) => x.id);
+  }
+
+  async function countUsers() {
+    const r = await db.query('select count(*)::int as n from users');
+    return r.rows[0].n;
+  }
+
+  async function updateProfile(userId, patch) {
+    const sets = [];
+    const params = [userId];
+    if (patch.displayName !== undefined) { params.push(patch.displayName); sets.push('display_name = $' + params.length); }
+    if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
+    if (patch.avatarId !== undefined) { params.push(patch.avatarId); sets.push('avatar_id = $' + params.length); }
+    if (!sets.length) return getUserById(userId);
+    const r = await db.query(
+      'update users set ' + sets.join(', ') + ' where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, created_at, last_seen_at',
+      params);
+    return r.rows[0] || null;
+  }
+
+  async function listUsers(meId, search) {
+    const needle = normUsername(search).replace(/\s+/g, ' ');
+    const pattern = '%' + escapeLike(needle) + '%';
+    const r = await db.query(
+      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.created_at, u.last_seen_at,
+              (select cm.chat_id::int from chat_members cm
+                 join chats c on c.id = cm.chat_id and c.kind = 'direct'
+                 join chat_members mine on mine.chat_id = cm.chat_id and mine.user_id = $1
+                where cm.user_id = u.id limit 1) as direct_chat_id
+         from users u
+        where u.id <> $1 and (u.username_lc like $2 or lower(u.display_name) like $2)
+        order by (u.username_lc = $3) desc, u.username_lc
+        limit 60`,
+      [meId, pattern, needle]);
+    return r.rows.map((row) => Object.assign(toUser(row), { online: !!isOnline(row.id), directChatId: row.direct_chat_id ?? null }));
+  }
+
+  /* ---------- Аватарки ---------- */
+  async function createAvatar(mime, data) {
+    const ins = await db.query('insert into avatars (mime, data, size) values ($1, $2, $3) returning id::int as id', [mime, data, data.length]);
+    return ins.rows[0].id;
+  }
+
+  async function getAvatar(id) {
+    const r = await db.query('select id::int as id, mime, data, size, created_at from avatars where id = $1', [id]);
+    const row = r.rows[0];
+    if (!row) return null;
+    let data = row.data;
+    if (typeof data === 'string') data = Buffer.from(data.replace(/^\\x/, ''), 'hex'); // на случай hex-формата
+    return { id: row.id, mime: row.mime, data: Buffer.isBuffer(data) ? data : Buffer.from(data), size: row.size, createdAt: iso(row.created_at) };
+  }
+
+  async function deleteAvatarIfUnused(id) {
+    if (!id) return;
+    const used = await db.query(
+      `select (select count(*) from users where avatar_id = $1)
+            + (select count(*) from channels where avatar_id = $1)
+            + (select count(*) from communities where avatar_id = $1)
+            + (select count(*) from chats where avatar_id = $1) as n`, [id]);
+    if (Number(used.rows[0].n) === 0) await db.query('delete from avatars where id = $1', [id]);
+  }
+
+  async function cleanupOrphanAvatars() {
+    try { await db.query('delete from avatars a where not exists (select 1 from users u where u.avatar_id = a.id) and not exists (select 1 from channels c where c.avatar_id = a.id) and not exists (select 1 from communities m where m.avatar_id = a.id) and not exists (select 1 from chats ch where ch.avatar_id = a.id) and a.created_at < now() - interval \'1 day\''); }
+    catch (err) { console.error('[repo] очистка аватарок:', err.message); }
+  }
+
+  /* ---------- Чаты ---------- */
+  async function isMember(exec, chatId, userId) {
+    const r = await exec.query('select 1 from chat_members where chat_id = $1 and user_id = $2', [chatId, userId]);
+    return r.rows.length > 0;
+  }
+
+  async function memberIds(chatId, exec) {
+    const r = await (exec || db).query('select user_id::int as user_id from chat_members where chat_id = $1 order by joined_at, user_id', [chatId]);
+    return r.rows.map((x) => x.user_id);
+  }
+
+  async function chatMembers(exec, chatIds) {
+    if (!chatIds.length) return [];
+    const r = await exec.query(
+      `select cm.chat_id::int as chat_id, cm.user_id::int as user_id, cm.last_read_message_id::int as last_read,
+              u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at
+         from chat_members cm join users u on u.id = cm.user_id
+        where cm.chat_id = any($1::int[])
+        order by cm.joined_at, u.id`, [chatIds]);
+    return r.rows;
+  }
+
+  function serializeChat(row, memberRows, myId) {
+    const members = memberRows.map((m) => ({
+      id: m.user_id, username: m.username, displayName: m.display_name, color: m.color, avatarUrl: avatarUrl(m.avatar_id), lastSeenAt: iso(m.last_seen_at),
+      lastReadMessageId: m.last_read, online: !!isOnline(m.user_id)
+    }));
+    const mine = members.find((m) => m.id === myId);
+    const others = members.filter((m) => m.id !== myId);
+    let title, avatarColor, peer = null;
+    if (row.kind === 'direct') {
+      peer = others[0] || null;
+      title = peer ? peer.displayName : 'Удалённый пользователь';
+      avatarColor = peer ? peer.color : '#647687';
+    } else {
+      title = row.title || 'Группа';
+      avatarColor = colorForId(row.id);
+    }
+    const chat = {
+      id: row.id, kind: row.kind, title, avatarColor, avatarUrl: avatarUrl(row.avatar_id),
+      communityId: row.community_id ?? null, communityTitle: row.community_title ?? null,
+      peer: peer ? { id: peer.id, username: peer.username, displayName: peer.displayName, color: peer.color, avatarUrl: peer.avatarUrl, online: peer.online, lastSeenAt: peer.lastSeenAt } : null,
+      unread: row.unread || 0,
+      lastReadMessageId: mine ? mine.lastReadMessageId : 0,
+      peerLastReadMessageId: row.kind === 'direct' && peer ? peer.lastReadMessageId : null,
+      lastMessage: row.lm_id ? { id: row.lm_id, text: row.lm_text, senderId: row.lm_sender_id, senderName: row.lm_sender_name || '', createdAt: iso(row.lm_created_at) } : null,
+      createdBy: row.created_by ?? null,
+      createdAt: iso(row.created_at)
+    };
+    if (row.kind === 'group') {
+      chat.members = members.map((m) => ({ id: m.id, username: m.username, displayName: m.displayName, color: m.color, avatarUrl: m.avatarUrl, online: m.online }));
+      chat.isOwner = row.created_by === myId || (row.community_owner_id != null && row.community_owner_id === myId);
+    }
+    return chat;
+  }
+
+  async function loadChats(userId, onlyChatId) {
+    const params = [userId];
+    let extra = '';
+    if (onlyChatId) { params.push(onlyChatId); extra = ' and c.id = $2'; }
+    const rows = (await db.query(
+      `select c.id::int as id, c.kind, c.title, c.created_by::int as created_by, c.created_at, c.community_id::int as community_id,
+              c.avatar_id::int as avatar_id, cm.last_read_message_id::int as my_last_read,
+              comm.title as community_title, comm.owner_id::int as community_owner_id,
+              lm.id::int as lm_id, lm.text as lm_text, lm.sender_id::int as lm_sender_id,
+              lm.created_at as lm_created_at, lu.display_name as lm_sender_name,
+              (select count(*)::int from messages m
+                where m.chat_id = c.id and m.sender_id <> $1 and m.id > cm.last_read_message_id) as unread
+         from chat_members cm
+         join chats c on c.id = cm.chat_id
+         left join communities comm on comm.id = c.community_id
+         left join lateral (
+           select m.id, m.text, m.sender_id, m.created_at from messages m where m.chat_id = c.id order by m.id desc limit 1
+         ) lm on true
+         left join users lu on lu.id = lm.sender_id
+        where cm.user_id = $1${extra}
+        order by coalesce(lm.id, 0) desc, c.id desc`, params)).rows;
+    if (!rows.length) return [];
+    const memberRows = await chatMembers(db, rows.map((r) => r.id));
+    const byChat = new Map();
+    memberRows.forEach((m) => { if (!byChat.has(m.chat_id)) byChat.set(m.chat_id, []); byChat.get(m.chat_id).push(m); });
+    return rows.map((row) => serializeChat(row, byChat.get(row.id) || [], userId));
+  }
+
+  async function chatsForUser(userId) { return loadChats(userId, null); }
+  async function chatPayloadFor(chatId, userId) { const list = await loadChats(userId, chatId); return list[0] || null; }
+
+  async function createDirectChat(userA, userB) {
+    const key = Math.min(userA, userB) + ':' + Math.max(userA, userB);
+    return db.tx(async (q) => {
+      const existing = await q.query('select id::int as id from chats where dm_key = $1', [key]);
+      let chatId, created = false;
+      if (existing.rows.length) {
+        chatId = existing.rows[0].id;
+      } else {
+        const ins = await q.query(
+          "insert into chats (kind, dm_key, created_by) values ('direct', $1, $2) on conflict (dm_key) do nothing returning id::int as id",
+          [key, userA]);
+        if (ins.rows.length) { chatId = ins.rows[0].id; created = true; }
+        else { chatId = (await q.query('select id::int as id from chats where dm_key = $1', [key])).rows[0].id; }
+      }
+      await q.query('insert into chat_members (chat_id, user_id) values ($1, $2), ($1, $3) on conflict do nothing', [chatId, userA, userB]);
+      return { chatId, created };
+    });
+  }
+
+  async function createGroupChat(creatorId, title, memberIdsList, communityId) {
+    return db.tx(async (q) => {
+      const ins = await q.query("insert into chats (kind, title, created_by, community_id) values ('group', $1, $2, $3) returning id::int as id", [title, creatorId, communityId || null]);
+      const chatId = ins.rows[0].id;
+      const ids = Array.from(new Set([creatorId].concat(memberIdsList)));
+      for (const uid of ids) {
+        await q.query('insert into chat_members (chat_id, user_id) values ($1, $2) on conflict do nothing', [chatId, uid]);
+      }
+      return chatId;
+    });
+  }
+
+  async function leaveGroup(chatId, userId) {
+    return db.tx(async (q) => {
+      const c = await q.query('select id::int as id, kind, community_id::int as community_id, created_by::int as created_by from chats where id = $1', [chatId]);
+      if (!c.rows.length) return { ok: false, reason: 'not_found' };
+      // Сначала проверяем членство, и только потом вид чата: личный чат не покидают, и чужим не раскрываем его существование.
+      const mem = await q.query('select 1 from chat_members where chat_id = $1 and user_id = $2', [chatId, userId]);
+      if (!mem.rows.length) return { ok: false, reason: 'not_found' };
+      if (c.rows[0].kind !== 'group') return { ok: false, reason: 'not_group' };
+      await q.query('delete from chat_members where chat_id = $1 and user_id = $2', [chatId, userId]);
+      const left = await q.query('select count(*)::int as n from chat_members where chat_id = $1', [chatId]);
+      if (left.rows[0].n === 0) await q.query('delete from chats where id = $1', [chatId]);
+      return { ok: true };
+    });
+  }
+
+  /* ---------- Сообщения чатов ---------- */
+  const MESSAGE_SELECT =
+    `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.created_at,
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id
+       from messages m join users u on u.id = m.sender_id `;
+
+  async function listMessages(chatId, opts) {
+    opts = opts || {};
+    const lim = Math.max(1, Math.min(100, Number(opts.limit) || 50));
+    if (opts.around) {
+      const target = await db.query('select 1 from messages where id = $1 and chat_id = $2', [opts.around, chatId]);
+      if (!target.rows.length) return { messages: [], hasMore: false };
+      const beforeRes = await db.query(MESSAGE_SELECT + 'where m.chat_id = $1 and m.id < $2 order by m.id desc limit 25', [chatId, opts.around]);
+      const afterRes = await db.query(MESSAGE_SELECT + 'where m.chat_id = $1 and m.id >= $2 order by m.id asc limit 26', [chatId, opts.around]);
+      const rows = beforeRes.rows.reverse().concat(afterRes.rows);
+      return { messages: rows.map(toMessage), hasMore: false };
+    }
+    if (opts.after) {
+      const r = await db.query(MESSAGE_SELECT + 'where m.chat_id = $1 and m.id > $2 order by m.id asc limit $3', [chatId, opts.after, lim]);
+      return { messages: r.rows.map(toMessage), hasMore: false };
+    }
+    const params = [chatId];
+    let extra = '';
+    if (opts.before) { params.push(opts.before); extra = ' and m.id < $' + params.length; }
+    params.push(lim + 1);
+    const r = await db.query(MESSAGE_SELECT + 'where m.chat_id = $1' + extra + ' order by m.id desc limit $' + params.length, params);
+    const hasMore = r.rows.length > lim;
+    const rows = r.rows.slice(0, lim).reverse();
+    return { messages: rows.map(toMessage), hasMore };
+  }
+
+  async function insertMessage(chatId, senderId, text) {
+    return db.tx(async (q) => {
+      const ins = await q.query(
+        'insert into messages (chat_id, sender_id, text) values ($1, $2, $3) returning id::int as id, chat_id::int as chat_id, sender_id::int as sender_id, text, created_at',
+        [chatId, senderId, text]);
+      const row = ins.rows[0];
+      await q.query(
+        'update chat_members set last_read_message_id = greatest(last_read_message_id, $3) where chat_id = $1 and user_id = $2',
+        [chatId, senderId, row.id]);
+      const u = await q.query('select display_name as sender_name, username as sender_username, color as sender_color, avatar_id::int as sender_avatar_id from users where id = $1', [senderId]);
+      return toMessage(Object.assign({}, row, u.rows[0]));
+    });
+  }
+
+  async function markRead(chatId, userId, messageId) {
+    return db.tx(async (q) => {
+      const maxRes = await q.query('select coalesce(max(id), 0)::int as max_id from messages where chat_id = $1', [chatId]);
+      const maxId = maxRes.rows[0].max_id;
+      let target = maxId;
+      if (messageId != null) target = Math.min(Math.max(0, Number(messageId) || 0), maxId);
+      const upd = await q.query(
+        'update chat_members set last_read_message_id = greatest(last_read_message_id, $3) where chat_id = $1 and user_id = $2 returning last_read_message_id::int as last',
+        [chatId, userId, target]);
+      return upd.rows[0] ? upd.rows[0].last : 0;
+    });
+  }
+
+  /* ---------- Каналы ---------- */
+  function channelRowToPayload(row, myId) {
+    const isOwner = row.owner_id === myId;
+    return {
+      id: row.id, title: row.title, description: row.description || '', color: row.color, avatarUrl: avatarUrl(row.avatar_id),
+      owner: { id: row.owner_id, username: row.owner_username, displayName: row.owner_name, color: row.owner_color, avatarUrl: avatarUrl(row.owner_avatar_id) },
+      isOwner, subscribed: !!row.subscribed, canPost: isOwner,
+      subscribersCount: row.subscribers_count || 0, unread: row.unread || 0,
+      lastReadMessageId: row.my_last_read || 0,
+      lastMessage: row.lm_id ? { id: row.lm_id, text: row.lm_text, senderId: row.lm_sender_id, senderName: row.lm_sender_name || '', createdAt: iso(row.lm_created_at) } : null,
+      createdAt: iso(row.created_at)
+    };
+  }
+
+  const CHANNEL_SELECT = `
+    select c.id::int as id, c.title, c.description, c.color, c.avatar_id::int as avatar_id, c.created_at,
+           u.id::int as owner_id, u.username as owner_username, u.display_name as owner_name, u.color as owner_color, u.avatar_id::int as owner_avatar_id,
+           (select count(*)::int from channel_subscribers cs where cs.channel_id = c.id) as subscribers_count,
+           sub.channel_id is not null as subscribed,
+           coalesce(sub.last_read_message_id, 0)::int as my_last_read,
+           (case when sub.channel_id is not null then
+              (select count(*)::int from channel_messages m where m.channel_id = c.id and m.id > sub.last_read_message_id and m.sender_id <> $1)
+            else 0 end) as unread,
+           lm.id::int as lm_id, lm.text as lm_text, lm.sender_id::int as lm_sender_id, lm.created_at as lm_created_at, lu.display_name as lm_sender_name
+      from channels c
+      join users u on u.id = c.owner_id
+      left join channel_subscribers sub on sub.channel_id = c.id and sub.user_id = $1
+      left join lateral (select m.id, m.text, m.sender_id, m.created_at from channel_messages m where m.channel_id = c.id order by m.id desc limit 1) lm on true
+      left join users lu on lu.id = lm.sender_id`;
+
+  async function listChannels(viewerId, opts) {
+    opts = opts || {};
+    const params = [viewerId];
+    let where = '';
+    if (opts.mine) where = ' where sub.channel_id is not null';
+    else if (opts.owned) where = ' where c.owner_id = $1';
+    if (opts.q) { params.push('%' + escapeLike(opts.q) + '%'); where += (where ? ' and' : ' where') + ' (lower(c.title) like $' + params.length + ' or lower(c.description) like $' + params.length + ')'; }
+    const r = await db.query(CHANNEL_SELECT + where + ' order by coalesce(lm.id, 0) desc, c.id desc limit 100', params);
+    return r.rows.map((row) => channelRowToPayload(row, viewerId));
+  }
+
+  async function getChannelPayload(channelId, viewerId) {
+    const r = await db.query(CHANNEL_SELECT + ' where c.id = $2', [viewerId, channelId]);
+    return r.rows[0] ? channelRowToPayload(r.rows[0], viewerId) : null;
+  }
+
+  async function getChannelRow(channelId) {
+    const r = await db.query('select id::int as id, title, description, color, avatar_id::int as avatar_id, owner_id::int as owner_id, created_at from channels where id = $1', [channelId]);
+    return r.rows[0] || null;
+  }
+
+  async function channelSubscriberIds(channelId) {
+    const r = await db.query('select user_id::int as user_id from channel_subscribers where channel_id = $1', [channelId]);
+    return r.rows.map((x) => x.user_id);
+  }
+
+  async function createChannel(ownerId, { title, description, color }) {
+    const ins = await db.query(
+      'insert into channels (title, description, color, owner_id) values ($1, $2, $3, $4) returning id::int as id',
+      [title, description || '', color, ownerId]);
+    const id = ins.rows[0].id;
+    await db.query('insert into channel_subscribers (channel_id, user_id) values ($1, $2) on conflict do nothing', [id, ownerId]);
+    return id;
+  }
+
+  async function updateChannel(channelId, patch) {
+    const sets = [];
+    const params = [channelId];
+    if (patch.title !== undefined) { params.push(patch.title); sets.push('title = $' + params.length); }
+    if (patch.description !== undefined) { params.push(patch.description); sets.push('description = $' + params.length); }
+    if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
+    if (patch.avatarId !== undefined) { params.push(patch.avatarId); sets.push('avatar_id = $' + params.length); }
+    if (!sets.length) return;
+    await db.query('update channels set ' + sets.join(', ') + ' where id = $1', params);
+  }
+
+  async function subscribeChannel(channelId, userId) {
+    await db.query('insert into channel_subscribers (channel_id, user_id) values ($1, $2) on conflict do nothing', [channelId, userId]);
+  }
+
+  async function unsubscribeChannel(channelId, userId) {
+    const del = await db.query('delete from channel_subscribers where channel_id = $1 and user_id = $2 returning user_id', [channelId, userId]);
+    return del.rows.length > 0;
+  }
+
+  const CHANNEL_MESSAGE_SELECT =
+    `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.created_at,
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id
+       from channel_messages m join users u on u.id = m.sender_id `;
+
+  function toChannelMessage(row) {
+    return toMessage(row);
+  }
+
+  async function listChannelMessages(channelId, opts) {
+    opts = opts || {};
+    const lim = Math.max(1, Math.min(100, Number(opts.limit) || 50));
+    if (opts.after) {
+      const r = await db.query(CHANNEL_MESSAGE_SELECT + 'where m.channel_id = $1 and m.id > $2 order by m.id asc limit $3', [channelId, opts.after, lim]);
+      return { messages: r.rows.map(toChannelMessage), hasMore: false };
+    }
+    const params = [channelId];
+    let extra = '';
+    if (opts.before) { params.push(opts.before); extra = ' and m.id < $' + params.length; }
+    params.push(lim + 1);
+    const r = await db.query(CHANNEL_MESSAGE_SELECT + 'where m.channel_id = $1' + extra + ' order by m.id desc limit $' + params.length, params);
+    const hasMore = r.rows.length > lim;
+    return { messages: r.rows.slice(0, lim).reverse().map(toChannelMessage), hasMore };
+  }
+
+  async function insertChannelMessage(channelId, senderId, text) {
+    return db.tx(async (q) => {
+      const ins = await q.query(
+        'insert into channel_messages (channel_id, sender_id, text) values ($1, $2, $3) returning id::int as id, channel_id::int as channel_id, sender_id::int as sender_id, text, created_at',
+        [channelId, senderId, text]);
+      const row = ins.rows[0];
+      // Автор автоматически прочитал всё до своего поста включительно; у остальных новый пост станет непрочитанным.
+      await q.query('update channel_subscribers set last_read_message_id = greatest(last_read_message_id, $3) where channel_id = $1 and user_id = $2', [channelId, senderId, row.id]);
+      const u = await q.query('select display_name as sender_name, username as sender_username, color as sender_color, avatar_id::int as sender_avatar_id from users where id = $1', [senderId]);
+      return toChannelMessage(Object.assign({}, row, u.rows[0]));
+    });
+  }
+
+  async function markChannelRead(channelId, userId, messageId) {
+    return db.tx(async (q) => {
+      const maxRes = await q.query('select coalesce(max(id), 0)::int as max_id from channel_messages where channel_id = $1', [channelId]);
+      const maxId = maxRes.rows[0].max_id;
+      let target = maxId;
+      if (messageId != null) target = Math.min(Math.max(0, Number(messageId) || 0), maxId);
+      const upd = await q.query(
+        'update channel_subscribers set last_read_message_id = greatest(last_read_message_id, $3) where channel_id = $1 and user_id = $2 returning last_read_message_id::int as last',
+        [channelId, userId, target]);
+      return upd.rows[0] ? upd.rows[0].last : 0;
+    });
+  }
+
+  /* ---------- Сообщества ---------- */
+  function communityMemberRow(row) {
+    return {
+      id: row.user_id, username: row.username, displayName: row.display_name, color: row.color, avatarUrl: avatarUrl(row.avatar_id),
+      role: row.role, online: !!isOnline(row.user_id), lastSeenAt: iso(row.last_seen_at)
+    };
+  }
+
+  async function communityRole(communityId, userId) {
+    const r = await db.query('select role from community_members where community_id = $1 and user_id = $2', [communityId, userId]);
+    return r.rows[0] ? r.rows[0].role : null;
+  }
+
+  async function communityMemberIds(communityId, exec) {
+    const r = await (exec || db).query('select user_id::int as user_id from community_members where community_id = $1', [communityId]);
+    return r.rows.map((x) => x.user_id);
+  }
+
+  const COMMUNITY_SELECT = `
+    select m.id::int as id, m.title, m.description, m.color, m.avatar_id::int as avatar_id, m.created_at,
+           u.id::int as owner_id, u.username as owner_username, u.display_name as owner_name, u.color as owner_color, u.avatar_id::int as owner_avatar_id,
+           mine.role as my_role,
+           (select count(*)::int from community_members cm where cm.community_id = m.id) as members_count,
+           (select count(*)::int from chats ch where ch.community_id = m.id) as chats_count
+      from communities m
+      join users u on u.id = m.owner_id
+      left join community_members mine on mine.community_id = m.id and mine.user_id = $1`;
+
+  async function communityRowToPayload(row, viewerId) {
+    const chats = (await db.query(
+      `select c.id::int as id, c.title, c.community_id::int as community_id, c.avatar_id::int as avatar_id, cm.last_read_message_id::int as my_last_read,
+              (select count(*)::int from chat_members x where x.chat_id = c.id) as members_count,
+              (select count(*)::int from messages msg where msg.chat_id = c.id and msg.sender_id <> $2 and msg.id > cm.last_read_message_id) as unread
+         from chats c join chat_members cm on cm.chat_id = c.id and cm.user_id = $2
+        where c.community_id = $1 order by c.id asc`, [row.id, viewerId])).rows.map((c) => ({
+      id: c.id, title: c.title, avatarColor: colorForId(c.id), avatarUrl: avatarUrl(c.avatar_id), membersCount: c.members_count, unread: c.unread,
+      isMember: true
+    }));
+    return {
+      id: row.id, title: row.title, description: row.description || '', color: row.color, avatarUrl: avatarUrl(row.avatar_id),
+      owner: { id: row.owner_id, username: row.owner_username, displayName: row.owner_name, color: row.owner_color, avatarUrl: avatarUrl(row.owner_avatar_id) },
+      myRole: row.my_role || null, isOwner: row.owner_id === viewerId, isMember: !!row.my_role,
+      canManage: row.owner_id === viewerId,
+      membersCount: row.members_count, chatsCount: row.chats_count, chats,
+      unread: chats.reduce((s, c) => s + (c.unread || 0), 0),
+      createdAt: iso(row.created_at)
+    };
+  }
+
+  async function listCommunities(viewerId, opts) {
+    opts = opts || {};
+    const params = [viewerId];
+    let where = '';
+    if (opts.mine) where = ' where mine.community_id is not null';
+    if (opts.q) { params.push('%' + escapeLike(opts.q) + '%'); where += (where ? ' and' : ' where') + ' (lower(m.title) like $' + params.length + ' or lower(m.description) like $' + params.length + ')'; }
+    const r = await db.query(COMMUNITY_SELECT + where + ' order by (mine.community_id is not null) desc, m.id desc limit 60', params);
+    const out = [];
+    for (const row of r.rows) out.push(await communityRowToPayload(row, viewerId));
+    return out;
+  }
+
+  async function getCommunityPayload(communityId, viewerId) {
+    const r = await db.query(COMMUNITY_SELECT + ' where m.id = $2', [viewerId, communityId]);
+    return r.rows[0] ? communityRowToPayload(r.rows[0], viewerId) : null;
+  }
+
+  async function getCommunityRow(communityId) {
+    const r = await db.query('select id::int as id, title, description, color, avatar_id::int as avatar_id, owner_id::int as owner_id, created_at from communities where id = $1', [communityId]);
+    return r.rows[0] || null;
+  }
+
+  async function listCommunityMembers(communityId) {
+    const r = await db.query(
+      `select cm.user_id::int as user_id, cm.role, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at
+         from community_members cm join users u on u.id = cm.user_id
+        where cm.community_id = $1 order by (cm.role = 'owner') desc, (cm.role = 'admin') desc, cm.joined_at, u.id`, [communityId]);
+    return r.rows.map(communityMemberRow);
+  }
+
+  async function createCommunity(ownerId, { title, description, color }) {
+    return db.tx(async (q) => {
+      const ins = await q.query(
+        "insert into communities (title, description, color, owner_id) values ($1, $2, $3, $4) returning id::int as id",
+        [title, description || '', color, ownerId]);
+      const id = ins.rows[0].id;
+      await q.query("insert into community_members (community_id, user_id, role) values ($1, $2, 'owner')", [id, ownerId]);
+      return id;
+    });
+  }
+
+  async function updateCommunity(communityId, patch) {
+    const sets = [];
+    const params = [communityId];
+    if (patch.title !== undefined) { params.push(patch.title); sets.push('title = $' + params.length); }
+    if (patch.description !== undefined) { params.push(patch.description); sets.push('description = $' + params.length); }
+    if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
+    if (patch.avatarId !== undefined) { params.push(patch.avatarId); sets.push('avatar_id = $' + params.length); }
+    if (!sets.length) return;
+    await db.query('update communities set ' + sets.join(', ') + ' where id = $1', params);
+  }
+
+  async function joinCommunity(communityId, userId) {
+    await db.query("insert into community_members (community_id, user_id, role) values ($1, $2, 'member') on conflict do nothing", [communityId, userId]);
+  }
+
+  async function removeCommunityMember(communityId, userId) {
+    return db.tx(async (q) => {
+      const del = await q.query("delete from community_members where community_id = $1 and user_id = $2 and role <> 'owner' returning user_id", [communityId, userId]);
+      if (!del.rows.length) return false;
+      // Вышедший участник выходит и из всех чатов сообщества; сами чаты остаются.
+      await q.query('delete from chat_members cm using chats ch where cm.chat_id = ch.id and ch.community_id = $1 and cm.user_id = $2', [communityId, userId]);
+      return true;
+    });
+  }
+
+  async function createCommunityChat(communityId, creatorId, title, memberIdsList) {
+    return db.tx(async (q) => {
+      const ins = await q.query("insert into chats (kind, title, created_by, community_id) values ('group', $1, $2, $3) returning id::int as id", [title, creatorId, communityId]);
+      const chatId = ins.rows[0].id;
+      const ids = Array.from(new Set([creatorId].concat(memberIdsList || [])));
+      for (const uid of ids) await q.query('insert into chat_members (chat_id, user_id) values ($1, $2) on conflict do nothing', [chatId, uid]);
+      return chatId;
+    });
+  }
+
+  async function addCommunityChatMember(chatId, communityId, userId, adderId) {
+    return db.tx(async (q) => {
+      const c = await q.query('select id::int as id, community_id::int as community_id, created_by::int as created_by, kind from chats where id = $1', [chatId]);
+      if (!c.rows.length || c.rows[0].kind !== 'group' || c.rows[0].community_id !== communityId) return { ok: false, reason: 'not_found' };
+      const mem = await q.query('insert into chat_members (chat_id, user_id) values ($1, $2) on conflict do nothing returning user_id', [chatId, userId]);
+      return { ok: true, added: mem.rows.length > 0, created_by: c.rows[0].created_by };
+    });
+  }
+
+  async function removeCommunityChat(chatId, communityId) {
+    const del = await db.query('delete from chats where id = $1 and community_id = $2 returning id', [chatId, communityId]);
+    return del.rows.length > 0;
+  }
+
+  /* ---------- Поиск ---------- */
+  async function searchAll(userId, queryText) {
+    const q = normUsername(queryText).slice(0, 60);
+    if (!q) return { messages: [], users: [], chats: [], channels: [], communities: [], channelMessages: [] };
+    const pattern = '%' + escapeLike(q) + '%';
+    const myChats = await loadChats(userId, null);
+    const chatMap = new Map(myChats.map((c) => [c.id, c]));
+    const msgRows = (await db.query(
+      MESSAGE_SELECT + `join chat_members cm on cm.chat_id = m.chat_id and cm.user_id = $1
+       where m.text ilike $2 order by m.id desc limit 30`, [userId, pattern])).rows;
+    const messages = msgRows
+      .filter((r) => chatMap.has(r.chat_id))
+      .map((r) => Object.assign(toMessage(r), { chatTitle: chatMap.get(r.chat_id).title }));
+    const chats = myChats.filter((c) => {
+      const hay = (c.title + ' ' + (c.peer ? c.peer.username : '')).toLowerCase();
+      return hay.includes(q);
+    }).slice(0, 10);
+    const users = await listUsers(userId, q);
+    const channels = (await listChannels(userId, { q })).slice(0, 10);
+    const communities = (await listCommunities(userId, { q })).slice(0, 10);
+    // Сообщения из каналов, в которых пользователь подписан или владелец (подписчик всегда).
+    const channelMsgRows = (await db.query(
+      CHANNEL_MESSAGE_SELECT + ` join channel_subscribers cs on cs.channel_id = m.channel_id and cs.user_id = $1
+       where m.text ilike $2 order by m.id desc limit 20`, [userId, pattern])).rows;
+    const channelTitles = new Map(channels.map((c) => [c.id, c.title]));
+    const channelMessages = channelMsgRows.map((r) => Object.assign(toMessage(r), { channelId: r.channel_id, channelTitle: channelTitles.get(r.channel_id) || 'Канал' }));
+    return { messages, users: users.slice(0, 10), chats, channels, communities, channelMessages };
+  }
+
+  return {
+    setPresence(fn) { isOnline = fn; },
+    toUser, toMessage,
+    createUser, findByUsername, getUserById, existingUserIds, countUsers, updateProfile, listUsers,
+    createAvatar, getAvatar, deleteAvatarIfUnused, cleanupOrphanAvatars,
+    isMember, memberIds, chatsForUser, chatPayloadFor, createDirectChat, createGroupChat, leaveGroup,
+    listMessages, insertMessage, markRead,
+    listChannels, getChannelPayload, getChannelRow, channelSubscriberIds, createChannel, updateChannel, subscribeChannel, unsubscribeChannel,
+    listChannelMessages, insertChannelMessage, markChannelRead,
+    communityRole, communityMemberIds, listCommunities, getCommunityPayload, getCommunityRow, listCommunityMembers, createCommunity, updateCommunity, joinCommunity, removeCommunityMember, createCommunityChat, addCommunityChatMember, removeCommunityChat,
+    searchAll
+  };
+}
+
+module.exports = { createRepo, COLORS, normUsername, avatarUrl, colorForId, USERNAME_SRC };

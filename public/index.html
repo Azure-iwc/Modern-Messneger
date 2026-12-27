@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111111">
+<meta name="description" content="Modern messenger — мессенджер в стиле Windows 8.0 с регистрацией и реальными пользователями: личные и групповые чаты, каналы, сообщества и аватарки в реальном времени.">
+<title>Modern messenger — мессенджер в стиле Windows 8.0</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css?v=4">
+</head>
+<body data-theme="dark">
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 4 7 12l8 8"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M3 12h17M13 5l7 7-7 7"/></symbol>
+  <symbol id="i-emoji" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.3 2 2 3.5 2s2.6-.7 3.5-2"/><path d="M9 9.5v1.5M15 9.5v1.5" stroke-width="2.4"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5.5 5.5"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5.5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="18.5" r="2.5"/><path d="m8.2 10.8 7.6-4M8.2 13.2l7.6 4"/></symbol>
+  <symbol id="i-start" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8"/><rect x="13" y="3" width="8" height="8"/><rect x="3" y="13" width="8" height="8"/><rect x="13" y="13" width="8" height="8"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12"/><path d="M8 20h8M12 16v4"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M3 4h18v12H10.5L5.5 20v-4H3z"/><path d="M7.5 8.5h9M7.5 12h6"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M2.8 19.5c.5-3.3 2.9-5.2 6.2-5.2s5.7 1.9 6.2 5.2"/><path d="M15.5 5.2a3 3 0 0 1 0 5.7M17.5 14.6c2 .5 3.4 2.1 3.8 4.4"/></symbol>
+  <symbol id="i-group" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M2.8 19.5c.5-3.3 2.9-5.2 6.2-5.2 1.3 0 2.5.3 3.4.8"/><circle cx="17.5" cy="15.8" r="4.3"/><path d="M17.5 13.8v4M15.5 15.8h4"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3h6l-1 6 3.5 3.5v1H6.5v-1L10 9z"/><path d="M12 13.5V21"/></symbol>
+  <symbol id="i-leave" viewBox="0 0 24 24"><path d="M10 4H4v16h6"/><path d="M9 12h11M16 8l4 4-4 4"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12.5 5.5 5.5L20 6.5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12"/><path d="M16 8V4H4v12h4"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.6" r="1.1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.3 1.3"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.3-1.3"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H4v16h6"/><path d="M9 12h11M16 8l4 4-4 4"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/></symbol>
+  <symbol id="i-broadcast" viewBox="0 0 24 24"><path d="M4 10v4h4l8 5V5l-8 5z"/><path d="M19 9a4.5 4.5 0 0 1 0 6"/></symbol>
+  <symbol id="i-community" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14"/><circle cx="8.5" cy="10" r="1.6"/><path d="m4 17 5-5 4 3 3-2 4 4"/></symbol>
+</svg>
+
+<main id="app" hidden>
+  <!-- Начальный экран -->
+  <section id="start" class="screen start" hidden aria-label="Начальный экран Modern messenger">
+    <div class="start-scroll" id="startScroll">
+      <header class="start-head">
+        <div class="brand" aria-label="Modern messenger">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <span><b>Modern</b> messenger</span>
+        </div>
+        <button class="user-chip" data-action="open-account" id="userChip" aria-label="Профиль и настройки"></button>
+      </header>
+      <div id="startTiles"></div>
+      <footer class="start-foot">
+        <span>Сообщения приходят в реальном времени, пока открыт мессенджер.</span>
+        <span><kbd>Alt</kbd>+<kbd>C</kbd> или правый верхний угол — панель «Чармс».</span>
+      </footer>
+    </div>
+  </section>
+
+  <!-- Центр сообщений -->
+  <section id="hub" class="screen hub" hidden aria-label="Сообщения">
+    <aside class="hub-side" aria-label="Список чатов">
+      <header class="hub-side-head">
+        <button class="icon-btn" data-action="go-start" aria-label="Назад на начальный экран"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg></button>
+        <h1>Сообщения</h1>
+        <button class="icon-btn" data-action="to-people" aria-label="Люди: найти собеседника"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+      </header>
+      <div class="chat-list" id="chatList" aria-label="Чаты"></div>
+    </aside>
+    <section class="hub-main" id="hubMain" aria-label="Переписка">
+      <header class="chat-head" id="chatHead"></header>
+      <div class="msgs" id="msgs" tabindex="0" aria-label="Сообщения чата"></div>
+      <div class="empty-chat" id="emptyChat">
+        <svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg>
+        <h2>Выберите чат</h2>
+        <p>Откройте разговор в списке или найдите собеседника в разделе «Люди», чтобы начать новую переписку.</p>
+        <button class="btn" data-action="to-people">Открыть «Люди»</button>
+      </div>
+      <form class="composer" id="composer" autocomplete="off">
+        <button type="button" class="icon-btn" id="emojiBtn" data-action="toggle-emoji" aria-label="Эмодзи" aria-expanded="false" aria-controls="emojiPanel"><svg class="ic" aria-hidden="true"><use href="#i-emoji"/></svg></button>
+        <div class="emoji-panel" id="emojiPanel" role="group" aria-label="Выбор эмодзи" hidden></div>
+        <textarea id="msgInput" rows="1" placeholder="Введите сообщение" aria-label="Текст сообщения" maxlength="4000"></textarea>
+        <button type="submit" class="send-btn" id="sendBtn" aria-label="Отправить сообщение" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
+      </form>
+      <div class="appbar" id="appbar" role="toolbar" aria-label="Команды чата"></div>
+    </section>
+  </section>
+
+  <!-- Люди -->
+  <section id="people" class="screen people" hidden aria-label="Люди">
+    <header class="people-head">
+      <button class="icon-btn" data-action="go-start" aria-label="Назад на начальный экран"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg></button>
+      <h1>Люди</h1>
+      <span class="people-count" id="peopleCount"></span>
+    </header>
+    <div class="people-scroll">
+      <div class="people-tools">
+        <div class="search-box people-search">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="peopleSearch" type="search" placeholder="Найти по имени или логину" aria-label="Поиск людей" maxlength="50" autocomplete="off" spellcheck="false">
+        </div>
+        <button type="button" class="btn ghost" data-action="open-group-pane"><svg class="ic" aria-hidden="true"><use href="#i-group"/></svg>Новая группа</button>
+        <button type="button" class="btn ghost" data-action="copy-invite"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg>Ссылка для друзей</button>
+      </div>
+      <div class="people-grid" id="peopleGrid"></div>
+      <div class="people-empty" id="peopleEmpty" hidden></div>
+      <p class="people-note">Здесь только реальные зарегистрированные пользователи. Нажмите на плитку, чтобы открыть личный чат.</p>
+    </div>
+  </section>
+
+  <!-- Каналы -->
+  <section id="channels" class="screen channels" hidden aria-label="Каналы">
+    <header class="people-head">
+      <button type="button" class="icon-btn" data-action="go-start" aria-label="Назад на начальный экран"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg></button>
+      <h1>Каналы</h1>
+      <span class="people-count" id="channelsCount"></span>
+    </header>
+    <div class="people-scroll">
+      <div class="people-tools">
+        <div class="search-box people-search">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="channelsSearch" type="search" placeholder="Найти канал" aria-label="Поиск каналов" maxlength="60" autocomplete="off" spellcheck="false">
+        </div>
+        <button type="button" class="btn ghost" data-action="open-create-channel-pane"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg>Создать канал</button>
+      </div>
+      <div class="catalog-list" id="channelsList"></div>
+      <div class="people-empty" id="channelsEmpty" hidden></div>
+      <p class="people-note">В канале публикует только владелец, а подписчики читают посты. Каналы видны всем зарегистрированным пользователям.</p>
+    </div>
+  </section>
+
+  <!-- Просмотр канала -->
+  <section id="channelView" class="screen channel-view" hidden aria-label="Канал">
+    <header class="chat-head" id="channelHead"></header>
+    <div class="channel-info" id="channelInfo"></div>
+    <div class="msgs" id="channelMsgs" tabindex="0" aria-label="Публикации канала"></div>
+    <form class="composer" id="channelComposer" autocomplete="off" hidden>
+      <textarea id="channelInput" rows="1" placeholder="Новый пост в канале" aria-label="Текст поста" maxlength="4000"></textarea>
+      <button type="submit" class="send-btn" id="channelSendBtn" aria-label="Опубликовать пост" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
+    </form>
+    <div class="appbar" id="channelAppbar" role="toolbar" aria-label="Команды канала"></div>
+  </section>
+
+  <!-- Сообщества -->
+  <section id="communities" class="screen communities" hidden aria-label="Сообщества">
+    <header class="people-head">
+      <button type="button" class="icon-btn" data-action="go-start" aria-label="Назад на начальный экран"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg></button>
+      <h1>Сообщества</h1>
+      <span class="people-count" id="communitiesCount"></span>
+    </header>
+    <div class="people-scroll">
+      <div class="people-tools">
+        <div class="search-box people-search">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="communitiesSearch" type="search" placeholder="Найти сообщество" aria-label="Поиск сообществ" maxlength="60" autocomplete="off" spellcheck="false">
+        </div>
+        <button type="button" class="btn ghost" data-action="open-create-community-pane"><svg class="ic" aria-hidden="true"><use href="#i-community"/></svg>Создать сообщество</button>
+      </div>
+      <div class="catalog-list" id="communitiesList"></div>
+      <div class="people-empty" id="communitiesEmpty" hidden></div>
+      <p class="people-note">Сообщество объединяет несколько чатов под одним названием, как в WhatsApp: владелец добавляет участников и создаёт чаты, а участники общаются в них.</p>
+    </div>
+  </section>
+
+  <!-- Просмотр сообщества -->
+  <section id="communityView" class="screen community-view" hidden aria-label="Сообщество">
+    <header class="chat-head" id="communityHead"></header>
+    <div class="community-body" id="communityBody"></div>
+    <div class="appbar" id="communityAppbar" role="toolbar" aria-label="Команды сообщества"></div>
+  </section>
+
+  <div class="conn-banner" id="connBanner" role="status" hidden>Соединение потеряно — переподключаемся…</div>
+</main>
+
+<!-- Экран входа и регистрации -->
+<section id="auth" class="lock auth" aria-label="Вход в Modern messenger">
+  <div class="pano" aria-hidden="true"></div>
+  <div class="lock-clock">
+    <div class="lock-time" id="authTime">00:00</div>
+    <div class="lock-date" id="authDate"></div>
+  </div>
+  <div class="lock-user auth-card">
+    <div class="lock-avatar" id="authAvatar" aria-hidden="true">M</div>
+    <div class="lock-name" id="authTitle">Modern messenger</div>
+    <div class="lock-status" id="authSub">Войдите, чтобы продолжить переписку</div>
+    <div class="auth-boot" id="authBoot" role="status">Проверяем вход…</div>
+
+    <form id="loginForm" class="auth-form" hidden novalidate>
+      <div class="auth-msg" role="alert" hidden></div>
+      <div class="af-field">
+        <label for="loginUsername">Логин</label>
+        <input id="loginUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20" placeholder="например, alex" aria-describedby="loginUsernameErr">
+      </div>
+      <p class="af-err" id="loginUsernameErr"></p>
+      <div class="af-field">
+        <label for="loginPassword">Пароль</label>
+        <input id="loginPassword" name="password" type="password" autocomplete="current-password" maxlength="200" placeholder="Ваш пароль" aria-describedby="loginPasswordErr">
+      </div>
+      <p class="af-err" id="loginPasswordErr"></p>
+      <button type="submit" class="btn auth-submit" id="loginSubmit">Войти</button>
+      <button type="button" class="auth-switch" data-auth="register">Нет аккаунта? Зарегистрироваться</button>
+    </form>
+
+    <form id="registerForm" class="auth-form" hidden novalidate>
+      <div class="auth-msg" role="alert" hidden></div>
+      <div class="af-field">
+        <label for="regUsername">Логин</label>
+        <input id="regUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20" placeholder="латиница, цифры, _" aria-describedby="regUsernameHint regUsernameErr">
+      </div>
+      <p class="af-hint" id="regUsernameHint">3–20 символов: латинские буквы, цифры и подчёркивание. Другие увидят его как #логин.</p>
+      <p class="af-err" id="regUsernameErr"></p>
+      <div class="af-field">
+        <label for="regName">Как вас показывать</label>
+        <input id="regName" name="displayName" maxlength="40" autocomplete="name" placeholder="Имя и фамилия" aria-describedby="regNameErr">
+      </div>
+      <p class="af-err" id="regNameErr"></p>
+      <div class="af-field">
+        <label for="regPassword">Пароль</label>
+        <input id="regPassword" name="password" type="password" autocomplete="new-password" maxlength="200" placeholder="Не короче 8 символов" aria-describedby="regPasswordErr">
+      </div>
+      <p class="af-err" id="regPasswordErr"></p>
+      <button type="submit" class="btn auth-submit" id="regSubmit">Создать аккаунт</button>
+      <button type="button" class="auth-switch" data-auth="login">Уже есть аккаунт? Войти</button>
+    </form>
+
+    <div class="auth-retry" id="authRetry" hidden>
+      <p class="af-hint" id="authRetryText">Не удалось связаться с сервером.</p>
+      <button type="button" class="btn auth-submit" data-action="auth-retry">Повторить</button>
+    </div>
+  </div>
+  <div class="lock-brand"><svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg><span><b>Modern</b> messenger</span></div>
+</section>
+
+<!-- Панель «Чармс» -->
+<div class="charm-zone top" id="charmZoneTop" aria-hidden="true"></div>
+<div class="charm-zone bottom" id="charmZoneBottom" aria-hidden="true"></div>
+<div class="charms-scrim" id="charmsScrim" data-action="close-charms"></div>
+<aside class="charms" id="charms" aria-label="Панель управления" aria-hidden="true">
+  <button type="button" class="charm" data-action="charm" data-pane="search"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Поиск</span></button>
+  <button type="button" class="charm" data-action="charm" data-pane="share"><svg class="ic" aria-hidden="true"><use href="#i-share"/></svg><span>Поделиться</span></button>
+  <button type="button" class="charm" data-action="go-start"><svg class="ic" aria-hidden="true"><use href="#i-start"/></svg><span>Начальный экран</span></button>
+  <button type="button" class="charm" data-action="charm" data-pane="devices"><svg class="ic" aria-hidden="true"><use href="#i-devices"/></svg><span>Устройства</span></button>
+  <button type="button" class="charm" data-action="charm" data-pane="settings"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>Настройки</span></button>
+</aside>
+
+<!-- Затемнение и боковая панель -->
+<div class="scrim" id="scrim" data-action="close-pane" aria-hidden="true"></div>
+<aside class="pane" id="pane" role="dialog" aria-modal="true" aria-labelledby="paneTitle" aria-hidden="true">
+  <header class="pane-head">
+    <svg class="ic" aria-hidden="true" id="paneIcon"><use href="#i-gear"/></svg>
+    <h2 id="paneTitle">Настройки</h2>
+    <button type="button" class="icon-btn" data-action="close-pane" aria-label="Закрыть панель"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <div class="pane-body" id="paneBody"></div>
+</aside>
+
+<!-- Уведомление -->
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <button type="button" class="toast-main" data-action="toast-open" id="toastMain">
+    <span class="toast-app">Modern messenger</span>
+    <span class="toast-title" id="toastTitle"></span>
+    <span class="toast-text" id="toastText"></span>
+  </button>
+  <button type="button" class="toast-close" data-action="toast-close" aria-label="Закрыть уведомление"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
+</div>
+<noscript><p style="padding:24px;color:#fff;background:#111">Для работы Modern messenger нужен JavaScript.</p></noscript>
+<script src="/app.js?v=4"></script>
+</body>
+</html>
