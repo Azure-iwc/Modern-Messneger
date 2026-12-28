@@ -214,6 +214,49 @@
   }
   function hideToast() { $('#toast').classList.remove('show'); ui.toastChat = null; ui.toastChannel = null; ui.toastCommunity = null; }
 
+  /* ================= Системные уведомления (пуш) ================= */
+  // Когда приложение свёрнуто/в фоне, о новом сообщении сообщает системное уведомление:
+  // Android — через мост AndroidShell.notify (NotificationManager), ПК — через MMDesktop.notify (Electron Notification),
+  // браузер — через Notification API (если пользователь разрешил).
+  function appInBackground() { return document.hidden || (NATIVE && !document.hasFocus()); }
+  function systemNotify(title, text, opts) {
+    const o = opts || {};
+    if (!prefs || !prefs.notifications) return;
+    const t = String(title || 'Modern messenger').slice(0, 120);
+    const body = String(text || '').slice(0, 400);
+    try {
+      if (window.MMDesktop && typeof window.MMDesktop.notify === 'function') { window.MMDesktop.notify(t, body, Number(o.chatId) || 0); return; }
+      if (window.AndroidShell && typeof window.AndroidShell.notify === 'function') { window.AndroidShell.notify(t, body, Number(o.chatId) || 0); return; }
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        const n = new Notification(t, { body, icon: 'favicon.svg', tag: o.tag || undefined });
+        n.onclick = () => { try { window.focus(); n.close(); } catch (e) { /* окно недоступно */ } if (o.chatId) window.__mmOpenChatFromNative(o.chatId); };
+      }
+    } catch (e) { /* уведомления недоступны */ }
+  }
+  // Разрешение на системные уведомления в браузере запрашиваем только по действию пользователя.
+  function ensureNotifyPermission() {
+    if (NATIVE) return;
+    try {
+      if (typeof Notification === 'undefined') return;
+      if (Notification.permission === 'default') {
+        Notification.requestPermission().then((perm) => {
+          if (perm === 'denied') showToast({ title: 'Уведомления браузера запрещены', text: 'Разрешите их в настройках сайта, чтобы получать системные уведомления.' });
+        }).catch(() => {});
+      } else if (Notification.permission === 'denied') {
+        showToast({ title: 'Уведомления браузера запрещены', text: 'Разрешите уведомления для сайта в настройках браузера.' });
+      }
+    } catch (e) { /* нет Notification API */ }
+  }
+  // Нажатие на системное уведомление (ПК/Android): открыть нужный чат.
+  window.__mmOpenChatFromNative = function (chatId) {
+    const id = Number(chatId);
+    if (!id) return;
+    if (!data.user) { window.__mmPendingChatId = id; return; }
+    const go = () => { if (data.chats && data.chats.has(id)) { openChat(id).catch(() => {}); } };
+    if (data.chats && data.chats.has(id)) { go(); return; }
+    refreshChats().then(go).catch(() => {});
+  };
+
   /* ================= WebSocket ================= */
   let ws = null;
   function setServerOnline(v) {
@@ -525,6 +568,11 @@
     applyPrefs();
     ui.peopleQ = ''; ui.search = ''; ui.channelsQ = ''; ui.communitiesQ = ''; ui.serversQ = '';
     connectWS();
+    // Открытие чата по нажатию на системное уведомление (Android / ПК), если приложение запущено с ним.
+    if (window.__mmPendingChatId) {
+      const pendingId = window.__mmPendingChatId; window.__mmPendingChatId = 0;
+      if (data.chats.has(pendingId)) { openChat(pendingId).catch(() => {}); return; }
+    }
     // Нативный режим (file:// в Electron, assets в Android): адрес страницы не меняем, приглашения — только через #.
     const clearRoute = () => { try { if (history.replaceState && !NATIVE) history.replaceState(null, '', '/'); else if (history.replaceState && location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* file:// может запрещать замену адреса */ } };
     // Приглашение на сервер: /invite/КОД (только в веб-версии)
@@ -735,7 +783,10 @@
             if (ui.screen === 'hub') renderSidebar();
             else if (ui.screen === 'start') renderStart();
             if (inbound) {
-              if (prefs.notifications && document.hidden) showToast({ chatId: msg.chatId, title: chatTitle(merged), text: msgPreview(msg.message) });
+              if (prefs.notifications && appInBackground()) {
+                showToast({ chatId: msg.chatId, title: chatTitle(merged), text: msgPreview(msg.message) });
+                systemNotify(chatTitle(merged), msgPreview(msg.message), { chatId: msg.chatId, tag: 'chat-' + msg.chatId });
+              }
               playDing();
             }
           }
@@ -858,7 +909,11 @@
           refreshCatalogViews();
           if (inbound) {
             const ch = sv && (sv.channels || []).find((c) => c.id === msg.channelId);
-            if (prefs.notifications && document.hidden) showToast({ title: 'Сервер «' + serverTitle(sv) + '»' + (ch ? ' · #' + ch.title : ''), text: msgPreview(msg.message) });
+            const nTitle = 'Сервер «' + serverTitle(sv) + '»' + (ch ? ' · #' + ch.title : '');
+            if (prefs.notifications && appInBackground()) {
+              showToast({ title: nTitle, text: msgPreview(msg.message) });
+              systemNotify(nTitle, msgPreview(msg.message), { tag: 'server-' + msg.channelId });
+            }
             playDing();
           }
         }
@@ -955,7 +1010,11 @@
         else {
           refreshCatalogViews();
           if (inbound) {
-            if (prefs.notifications && document.hidden) showToast({ channelId: msg.channelId, title: 'Канал «' + channelTitle(ch) + '»', text: msgPreview(msg.message) });
+            const nTitle = 'Канал «' + channelTitle(ch) + '»';
+            if (prefs.notifications && appInBackground()) {
+              showToast({ channelId: msg.channelId, title: nTitle, text: msgPreview(msg.message) });
+              systemNotify(nTitle, msgPreview(msg.message), { tag: 'channel-' + msg.channelId });
+            }
             playDing();
           }
         }
@@ -3559,18 +3618,32 @@
       w.timer = null;
       if (!p2pWants.has(w.meta.id)) return;
       if (!ui.wsReady) { scheduleWantRetry(w, 3000); return; }
-      sendWS({ type: 'p2p', to: w.senderId, data: { kind: 'want', blobId: w.meta.id } });
+      sendWant(w);
       scheduleWantRetry(w, 15000);
     }, ms);
+  }
+  function sendWant(w) {
+    if (!p2pWants.has(w.meta.id)) return;
+    w.lastWantAt = Date.now();
+    w.tries = (w.tries || 0) + 1;
+    sendWS({ type: 'p2p', to: w.senderId, data: { kind: 'want', blobId: w.meta.id } });
+    // После нескольких попыток показываем мягкую ошибку с кнопкой «Повторить», но продолжаем ждать файл:
+    // его может отдать другое устройство отправителя, как только оно появится в сети.
+    if (w.tries === 3) failBlobNodes(w.meta.id, 'Файл пока недоступен: отправитель не в сети или файла нет на его устройстве');
   }
   function requestBlob(meta, senderId) {
     const id = meta.id;
     if (blobUrls.has(id)) { paintBlobNodes(id); return; }
     let w = p2pWants.get(id);
-    if (w) { w.senderId = senderId; w.meta = meta; if (!w.timer) scheduleWantRetry(w, 5000); return; }
-    w = { meta: Object.assign({}, meta), senderId, timer: null };
+    if (w) {
+      w.senderId = senderId; w.meta = Object.assign({}, meta);
+      if (Date.now() - (w.lastWantAt || 0) > 1500) sendWant(w);
+      if (!w.timer) scheduleWantRetry(w, 15000);
+      return;
+    }
+    w = { meta: Object.assign({}, meta), senderId, timer: null, tries: 0, lastWantAt: 0 };
     p2pWants.set(id, w);
-    sendWS({ type: 'p2p', to: senderId, data: { kind: 'want', blobId: id } });
+    sendWant(w);
     scheduleWantRetry(w, 15000);
   }
   function finishWant(id) { const w = p2pWants.get(id); if (w) { clearTimeout(w.timer); p2pWants.delete(id); } }
@@ -3704,14 +3777,15 @@
       if (!/^[a-f0-9]{16,64}$/i.test(blobId)) return;
       let rec = null;
       try { rec = await blobStore.get(blobId); } catch (e) { rec = null; }
-      if (!rec || !rec.blob) { sendWS({ type: 'p2p', to: senderId, data: { kind: 'unavailable', blobId } }); return; }
+      // Файла нет на этом устройстве — молчим и не мешаем: его может отдать другое устройство
+      // того же аккаунта (например, ПК-приложение, с которого файл отправлен).
+      if (!rec || !rec.blob) return;
       await serveBlob(senderId, blobId, rec.blob);
       return;
     }
     if (d.kind === 'unavailable') {
-      const blobId = String(d.blobId || '');
-      const w = p2pWants.get(blobId);
-      if (w) { finishWant(blobId); failBlobNodes(blobId, 'Файл больше не хранится у отправителя'); }
+      // Ответ «нет файла» от одного из устройств отправителя не обрывает ожидание:
+      // файл может прийти с другого его устройства.
       return;
     }
     if (d.kind === 'offer') { await acceptP2POffer(senderId, d); return; }
@@ -3984,7 +4058,10 @@
         break;
       }
       case 'toggle-sound': prefs.sound = !prefs.sound; savePrefs(); renderPane(); focusPaneId('swSound'); if (prefs.sound) playDing(true); break;
-      case 'toggle-notifications': prefs.notifications = !prefs.notifications; savePrefs(); renderPane(); focusPaneId('swNotif'); break;
+      case 'toggle-notifications':
+        prefs.notifications = !prefs.notifications; savePrefs(); renderPane(); focusPaneId('swNotif');
+        if (prefs.notifications) { ensureNotifyPermission(); if (!NATIVE && typeof Notification !== 'undefined' && Notification.permission === 'granted') systemNotify('Modern messenger', 'Уведомления включены — сообщения будут показываться здесь.', {}); }
+        break;
       case 'save-name': {
         const inp = $('#nameInput'), err = $('#nameErr'); if (!inp || !data.user) break;
         const val = inp.value.trim().replace(/\s+/g, ' ');
@@ -4160,6 +4237,8 @@
   function init() {
     populateEmoji(); applyPrefs(); tickClock();
     syncAttachmentButtons();
+    // ПК-приложение: клик по системному уведомлению открывает нужный чат.
+    try { if (window.MMDesktop && typeof window.MMDesktop.onOpenChat === 'function') window.MMDesktop.onOpenChat((chatId) => window.__mmOpenChatFromNative(chatId)); } catch (e) { /* нет моста */ }
     setAuthMode('login');
     setInterval(tickClock, 15000);
     setInterval(flipTiles, 8000);
