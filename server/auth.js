@@ -97,7 +97,7 @@ async function destroySession(db, token) {
 function attachUser(db) {
   return async (req, res, next) => {
     try {
-      const token = getCookie(req, COOKIE_NAME);
+      const token = getCookie(req, COOKIE_NAME) || bearerToken(req);
       req.sessionToken = token || null;
       req.user = token ? await userByToken(db, token) : null;
       next();
@@ -105,6 +105,13 @@ function attachUser(db) {
       next(err);
     }
   };
+}
+
+// Токен сессии из заголовка Authorization: Bearer … (для нативных приложений, где cookie недоступны)
+function bearerToken(req) {
+  const h = String((req.headers && req.headers.authorization) || '');
+  const m = h.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : '';
 }
 
 function requireAuth(req, res, next) {
@@ -117,5 +124,5 @@ function requireAuth(req, res, next) {
 module.exports = {
   COOKIE_NAME, hashPassword, verifyPassword, newSessionToken, hashToken,
   parseCookies, getCookie, isSecureRequest, setSessionCookie, clearSessionCookie,
-  createSession, userByToken, destroySession, attachUser, requireAuth
+  createSession, userByToken, destroySession, attachUser, requireAuth, bearerToken
 };

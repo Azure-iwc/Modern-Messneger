@@ -219,11 +219,16 @@ function createHub({ server, db, repo }) {
   });
 
   function onUpgrade(req, socket, head) {
-    let pathname = '';
-    try { pathname = new URL(req.url, 'http://internal').pathname; } catch (_) { socket.destroy(); return; }
+    let pathname = '', queryToken = '';
+    try {
+      const u = new URL(req.url, 'http://internal');
+      pathname = u.pathname;
+      queryToken = u.searchParams.get('token') || '';
+    } catch (_) { socket.destroy(); return; }
     if (pathname !== '/ws') { socket.destroy(); return; }
     (async () => {
-      const token = auth.getCookie(req, auth.COOKIE_NAME);
+      // Нативные приложения (локальные страницы) не могут использовать cookie — токен передают в query.
+      const token = auth.getCookie(req, auth.COOKIE_NAME) || auth.bearerToken(req) || queryToken;
       const user = token ? await auth.userByToken(db, token) : null;
       if (!user) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');

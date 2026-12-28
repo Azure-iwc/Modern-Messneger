@@ -115,12 +115,38 @@
   function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) { /* хранилище недоступно */ } }
 
   /* ================= Сеть: API ================= */
+  // Нативный режим (Electron-приложение на ПК, Android-приложение): страницы и скрипты лежат локально,
+  // а к серверу идут только запросы API/WebSocket. Такой оболочке доступен адрес сервера через мост,
+  // сессия — по токену (Authorization: Bearer), без cookie.
+  const NATIVE_SERVER = (function () {
+    try {
+      if (window.MMDesktop && window.MMDesktop.serverUrl) return String(window.MMDesktop.serverUrl).replace(/\/+$/, '');
+      if (window.AndroidShell && window.AndroidShell.getServerUrl) return String(window.AndroidShell.getServerUrl()).replace(/\/+$/, '');
+    } catch (e) { /* не нативный режим */ }
+    return '';
+  })();
+  const NATIVE = !!NATIVE_SERVER;
+  const LINK_BASE = NATIVE ? NATIVE_SERVER : location.origin;
+  const TOKEN_KEY = 'mm_token_v1';
+  function authToken() { if (!NATIVE) return ''; try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
+  function setAuthToken(t) { if (!NATIVE) return; try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch (e) { /* хранилище недоступно */ } }
+  function apiUrl(url) { return NATIVE && url.startsWith('/') ? NATIVE_SERVER + url : url; }
+  // Абсолютный адрес картинки-аватарки для нативного режима (токен — в query, т. к. <img> не шлёт заголовки).
+  function avatarSrc(url) {
+    if (!url) return '';
+    if (!NATIVE) return url;
+    const abs = /^https?:\/\//i.test(url) ? url : NATIVE_SERVER + (url.startsWith('/') ? '' : '/') + url;
+    const t = authToken();
+    if (!t) return abs;
+    return abs + (abs.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(t);
+  }
   let tempSeq = 0;
   async function api(method, url, body) {
-    const opts = { method, credentials: 'same-origin', headers: { Accept: 'application/json' } };
+    const opts = { method, credentials: NATIVE ? 'omit' : 'same-origin', headers: { Accept: 'application/json' } };
     if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    if (NATIVE) { const t = authToken(); if (t) opts.headers.Authorization = 'Bearer ' + t; }
     let res;
-    try { res = await fetch(url, opts); }
+    try { res = await fetch(apiUrl(url), opts); }
     catch (e) { const err = new Error('Не удалось связаться с сервером. Проверьте подключение к интернету.'); err.network = true; throw err; }
     let json = null;
     try { json = await res.json(); } catch (e) { /* тело не JSON */ }
@@ -131,6 +157,7 @@
       if (res.status === 401 && url !== '/api/login' && url !== '/api/me' && url !== '/api/logout') handleSessionLost();
       throw err;
     }
+    if (NATIVE && json && typeof json.token === 'string' && json.token) setAuthToken(json.token);
     return json || {};
   }
 
@@ -198,9 +225,16 @@
     clearTimeout(ui.wsTimer);
     if (!data.user) return;
     try { if (ws) { ws.onclose = null; ws.close(); } } catch (e) { /* уже закрыт */ }
-    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    let wsUrl;
+    if (NATIVE) {
+      wsUrl = NATIVE_SERVER.replace(/^http/i, 'ws') + '/ws';
+      const t = authToken(); if (t) wsUrl += '?token=' + encodeURIComponent(t);
+    } else {
+      const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      wsUrl = proto + location.host + '/ws';
+    }
     let sock;
-    try { sock = new WebSocket(proto + location.host + '/ws'); } catch (e) { scheduleReconnect(); return; }
+    try { sock = new WebSocket(wsUrl); } catch (e) { scheduleReconnect(); return; }
     ws = sock;
     sock.onopen = () => {
       if (ws !== sock) return;
@@ -284,11 +318,11 @@
     if (!chat || chat.kind !== 'direct' || !chat.peerLastReadMessageId) return false;
     return messageId <= chat.peerLastReadMessageId;
   }
-  function chatInviteLink(username) { return location.origin + '/#' + encodeURIComponent(username); }
+  function chatInviteLink(username) { return LINK_BASE + '/#' + encodeURIComponent(username); }
   function cleanUsername(v) { return String(v == null ? '' : v).trim().toLowerCase().replace(/^[#@\s]+/, ''); }
   // Аватар сущности: загруженная картинка или первая буква имени на цветном фоне.
   function entityAvatar(entity) {
-    if (entity && entity.avatarUrl) return '<img src="' + esc(entity.avatarUrl) + '" alt="" loading="lazy">';
+    if (entity && entity.avatarUrl) return '<img src="' + esc(avatarSrc(entity.avatarUrl)) + '" alt="" loading="lazy">';
     const name = entity ? (entity.displayName || entity.title || entity.name || '?') : '?';
     return esc(firstInitial(name));
   }
@@ -356,7 +390,7 @@
   function serverTitle(sv) { return sv ? (sv.title || 'Сервер') : ''; }
   function serverEntity(sv) { return { title: serverTitle(sv), color: sv && sv.color }; }
   function serversUnread() { let n = 0; data.servers.forEach((sv) => { n += sv.unread || 0; }); return n; }
-  function serverInviteLink(sv) { return sv && sv.inviteCode ? location.origin + '/invite/' + sv.inviteCode : ''; }
+  function serverInviteLink(sv) { return sv && sv.inviteCode ? LINK_BASE + '/invite/' + sv.inviteCode : ''; }
   function serverChannelTitle(ch) { return ch ? (ch.title || 'канал') : ''; }
   function channelTileHTML(ch, size) {
     const unread = ch.unread > 0 ? '<span class="tile-badge" aria-hidden="true">' + (ch.unread > 99 ? '99+' : ch.unread) + '</span>' : '';
@@ -491,27 +525,30 @@
     applyPrefs();
     ui.peopleQ = ''; ui.search = ''; ui.channelsQ = ''; ui.communitiesQ = ''; ui.serversQ = '';
     connectWS();
-    // Приглашение на сервер: /invite/КОД
-    const srvInvite = location.pathname.match(/^\/invite\/([A-Za-z0-9_-]{4,64})\/?$/);
+    // Нативный режим (file:// в Electron, assets в Android): адрес страницы не меняем, приглашения — только через #.
+    const clearRoute = () => { try { if (history.replaceState && !NATIVE) history.replaceState(null, '', '/'); else if (history.replaceState && location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* file:// может запрещать замену адреса */ } };
+    // Приглашение на сервер: /invite/КОД (только в веб-версии)
+    const srvInvite = NATIVE ? null : location.pathname.match(/^\/invite\/([A-Za-z0-9_-]{4,64})\/?$/);
     if (srvInvite) {
-      if (history.replaceState) history.replaceState(null, '', '/');
+      clearRoute();
       joinServerByCode(srvInvite[1]).then(() => { if (ui.serverId) openServer(ui.serverId); }).catch(() => {});
       return;
     }
     // Приглашение по ссылке: /#логин (и старый вариант /@логин)
     const hashMatch = location.hash.match(/^#([a-zA-Z0-9_]{3,20})$/);
-    const pathMatch = location.pathname.match(/^\/@([a-zA-Z0-9_]{3,20})\/?$/);
+    const pathMatch = NATIVE ? null : location.pathname.match(/^\/@([a-zA-Z0-9_]{3,20})\/?$/);
     const inv = (hashMatch && hashMatch[1]) || (pathMatch && pathMatch[1]) || null;
     if (inv && inv.toLowerCase() !== user.username) {
       const target = Array.from(data.users.values()).find((u) => u.username === inv.toLowerCase());
       if (target) {
-        if (history.replaceState) history.replaceState(null, '', '/');
+        clearRoute();
         openChatWithUser(target.id).catch((e) => showToast({ title: 'Не удалось открыть чат', text: e.message }));
         return;
       }
     }
     showScreen('start');
-    if (history.replaceState && (location.pathname !== '/' || location.hash)) history.replaceState(null, '', '/');
+    if (!NATIVE && history.replaceState && (location.pathname !== '/' || location.hash)) history.replaceState(null, '', '/');
+    else if (NATIVE) clearRoute();
   }
   async function loadAll() {
     const [meRes, chatsRes, usersRes, channelsRes, communitiesRes, serversRes] = await Promise.all([
@@ -528,11 +565,13 @@
     (serversRes.servers || []).forEach((sv) => storeServer(sv));
   }
   function handleSessionLost() {
+    if (NATIVE) setAuthToken(null);
     if (ui.screen === 'auth') return;
     showAuth(); setAuthMessage($('#loginForm'), 'Сессия истекла — войдите снова.');
   }
   async function logout() {
     try { await api('POST', '/api/logout'); } catch (e) { /* выходим в любом случае */ }
+    setAuthToken(null);
     showAuth();
   }
   async function refreshChats() {
@@ -2317,7 +2356,9 @@
     if (!/^image\/(jpeg|png|webp)$/i.test(file.type)) { showToast({ title: 'Неподдерживаемый формат', text: 'Подойдут JPG, PNG или WebP.' }); return; }
     if (file.size > 512 * 1024) { showToast({ title: 'Фото слишком большое', text: 'Максимум 512 КБ. Выберите файл поменьше.' }); return; }
     try {
-      const res = await fetch(avatarEndpoint(tgt.kind, tgt.id), { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': file.type, Accept: 'application/json' }, body: file });
+      const upHeaders = { 'Content-Type': file.type, Accept: 'application/json' };
+      if (NATIVE) { const t = authToken(); if (t) upHeaders.Authorization = 'Bearer ' + t; }
+      const res = await fetch(apiUrl(avatarEndpoint(tgt.kind, tgt.id)), { method: 'POST', credentials: NATIVE ? 'omit' : 'same-origin', headers: upHeaders, body: file });
       let json = null; try { json = await res.json(); } catch (err) { /* тело не JSON */ }
       if (res.status === 401) { handleSessionLost(); return; }
       if (!res.ok) throw new Error((json && json.error && json.error.message) || 'Ошибка сервера (' + res.status + ').');

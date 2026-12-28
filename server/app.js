@@ -108,6 +108,17 @@ function createApp({ db, repo, hub }) {
     next();
   });
 
+  // CORS для нативных приложений: страницы у них локальные, а запросы к API идут с другого origin.
+  // Нативные клиенты не используют cookie — сессия передаётся заголовком Authorization: Bearer.
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '600');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    next();
+  });
+
   app.get('/healthz', ah(async (req, res) => {
     await db.query('select 1');
     res.json({ ok: true });
@@ -133,7 +144,7 @@ function createApp({ db, repo, hub }) {
     }
     const token = await auth.createSession(db, row.id);
     auth.setSessionCookie(req, res, token);
-    res.status(201).json({ user: publicUser(row) });
+    res.status(201).json({ user: publicUser(row), token });
   }));
 
   api.post('/login', authLimiter, ah(async (req, res) => {
@@ -148,7 +159,7 @@ function createApp({ db, repo, hub }) {
     if (row.banned_at) return fail(res, 403, 'banned', 'Аккаунт заблокирован администратором Modern messenger.');
     const token = await auth.createSession(db, row.id);
     auth.setSessionCookie(req, res, token);
-    res.json({ user: publicUser(row) });
+    res.json({ user: publicUser(row), token });
   }));
 
   api.post('/logout', ah(async (req, res) => {
@@ -317,7 +328,14 @@ function createApp({ db, repo, hub }) {
   }));
 
   /* ---------- Аватарки ---------- */
-  api.get('/avatars/:id', auth.requireAuth, ah(async (req, res) => {
+  // В нативном приложении картинки грузятся тегом <img>, который не умеет заголовок Authorization,
+  // поэтому для этого маршрута допускается токен в query (?token=…).
+  api.get('/avatars/:id', ah(async (req, res, next) => {
+    if (!req.user && typeof req.query.token === 'string' && req.query.token) {
+      req.user = await auth.userByToken(db, req.query.token);
+    }
+    next();
+  }), auth.requireAuth, ah(async (req, res) => {
     const id = toId(req.params.id);
     const av = id ? await repo.getAvatar(id) : null;
     if (!av) return fail(res, 404, 'not_found', 'Изображение не найдено.');
