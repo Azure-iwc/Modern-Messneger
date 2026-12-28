@@ -1,8 +1,12 @@
 'use strict';
-// Доступ к данным: пользователи, чаты, сообщения, каналы, сообщества, аватарки, поиск.
+// Доступ к данным: пользователи, чаты, сообщения, каналы, сообщества, серверы, аватарки, поиск.
+
+const crypto = require('node:crypto');
 
 const COLORS = ['#1BA1E2', '#00ABA9', '#008A00', '#60A917', '#A4C400', '#0050EF', '#6A00FF', '#AA00FF', '#F472D0', '#D80073', '#A20025', '#E51400', '#FA6800', '#F0A30A', '#E3C800', '#825A2C', '#6D8764', '#647687', '#76608A', '#87794E'];
 const USERNAME_SRC = '[a-z0-9_]{3,20}';
+// Логины, которые всегда получают права администратора приложения.
+const ADMIN_LOGINS = ['azure'];
 
 function iso(v) { return v instanceof Date ? v.toISOString() : new Date(v).toISOString(); }
 function escapeLike(s) { return String(s).toLowerCase().replace(/[\\%_]/g, '\\$&'); }
@@ -16,7 +20,7 @@ function createRepo(db) {
   function toUser(row) {
     return {
       id: row.id, username: row.username, displayName: row.display_name, color: row.color,
-      avatarUrl: avatarUrl(row.avatar_id),
+      avatarUrl: avatarUrl(row.avatar_id), isAdmin: !!row.is_admin,
       createdAt: iso(row.created_at), lastSeenAt: iso(row.last_seen_at)
     };
   }
@@ -30,13 +34,14 @@ function createRepo(db) {
 
   /* ---------- Пользователи ---------- */
   async function createUser({ username, usernameLc, displayName, passwordHash }) {
+    const isAdmin = ADMIN_LOGINS.includes(String(usernameLc || '').toLowerCase());
     return db.tx(async (q) => {
       const ins = await q.query(
-        'insert into users (username, username_lc, display_name, password_hash) values ($1, $2, $3, $4) returning id::int as id',
-        [username, usernameLc, displayName, passwordHash]);
+        'insert into users (username, username_lc, display_name, password_hash, is_admin) values ($1, $2, $3, $4, $5) returning id::int as id',
+        [username, usernameLc, displayName, passwordHash, isAdmin]);
       const id = ins.rows[0].id;
       const upd = await q.query(
-        'update users set color = $2 where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, created_at, last_seen_at',
+        'update users set color = $2 where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, created_at, last_seen_at',
         [id, COLORS[id % COLORS.length]]);
       return upd.rows[0];
     });
@@ -44,24 +49,24 @@ function createRepo(db) {
 
   async function findByUsername(usernameLc) {
     const r = await db.query(
-      'select id::int as id, username, display_name, color, avatar_id::int as avatar_id, password_hash, created_at, last_seen_at from users where username_lc = $1',
+      'select id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, banned_at, password_hash, created_at, last_seen_at from users where username_lc = $1',
       [usernameLc]);
     return r.rows[0] || null;
   }
 
   async function getUserById(id) {
-    const r = await db.query('select id::int as id, username, display_name, color, avatar_id::int as avatar_id, created_at, last_seen_at from users where id = $1', [id]);
+    const r = await db.query('select id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, banned_at, created_at, last_seen_at from users where id = $1', [id]);
     return r.rows[0] || null;
   }
 
   async function existingUserIds(ids) {
     if (!ids.length) return [];
-    const r = await db.query('select id::int as id from users where id = any($1::int[])', [ids]);
+    const r = await db.query('select id::int as id from users where id = any($1::int[]) and banned_at is null', [ids]);
     return r.rows.map((x) => x.id);
   }
 
   async function countUsers() {
-    const r = await db.query('select count(*)::int as n from users');
+    const r = await db.query('select count(*)::int as n from users where banned_at is null');
     return r.rows[0].n;
   }
 
@@ -73,7 +78,7 @@ function createRepo(db) {
     if (patch.avatarId !== undefined) { params.push(patch.avatarId); sets.push('avatar_id = $' + params.length); }
     if (!sets.length) return getUserById(userId);
     const r = await db.query(
-      'update users set ' + sets.join(', ') + ' where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, created_at, last_seen_at',
+      'update users set ' + sets.join(', ') + ' where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, created_at, last_seen_at',
       params);
     return r.rows[0] || null;
   }
@@ -82,13 +87,13 @@ function createRepo(db) {
     const needle = normUsername(search).replace(/\s+/g, ' ');
     const pattern = '%' + escapeLike(needle) + '%';
     const r = await db.query(
-      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.created_at, u.last_seen_at,
+      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.created_at, u.last_seen_at,
               (select cm.chat_id::int from chat_members cm
                  join chats c on c.id = cm.chat_id and c.kind = 'direct'
                  join chat_members mine on mine.chat_id = cm.chat_id and mine.user_id = $1
                 where cm.user_id = u.id limit 1) as direct_chat_id
          from users u
-        where u.id <> $1 and (u.username_lc like $2 or lower(u.display_name) like $2)
+        where u.id <> $1 and u.banned_at is null and (u.username_lc like $2 or lower(u.display_name) like $2)
         order by (u.username_lc = $3) desc, u.username_lc
         limit 60`,
       [meId, pattern, needle]);
@@ -591,6 +596,311 @@ function createRepo(db) {
     return del.rows.length > 0;
   }
 
+  /* ---------- Серверы (как в Discord) ---------- */
+  function serverMemberRow(row) {
+    return {
+      id: row.user_id, username: row.username, displayName: row.display_name, color: row.color, avatarUrl: avatarUrl(row.avatar_id),
+      role: row.role, online: !!isOnline(row.user_id), lastSeenAt: iso(row.last_seen_at)
+    };
+  }
+
+  async function serverRole(serverId, userId) {
+    const r = await db.query('select role from server_members where server_id = $1 and user_id = $2', [serverId, userId]);
+    return r.rows[0] ? r.rows[0].role : null;
+  }
+
+  async function serverMemberIds(serverId, exec) {
+    const r = await (exec || db).query('select user_id::int as user_id from server_members where server_id = $1', [serverId]);
+    return r.rows.map((x) => x.user_id);
+  }
+
+  async function listServerMembers(serverId) {
+    const r = await db.query(
+      `select sm.user_id::int as user_id, sm.role, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at
+         from server_members sm join users u on u.id = sm.user_id
+        where sm.server_id = $1
+        order by (sm.role = 'owner') desc, (sm.role = 'admin') desc, sm.joined_at, u.id`, [serverId]);
+    return r.rows.map(serverMemberRow);
+  }
+
+  const SERVER_SELECT = `
+    select s.id::int as id, s.title, s.description, s.color, s.invite_code, s.created_at,
+           u.id::int as owner_id, u.username as owner_username, u.display_name as owner_name, u.color as owner_color, u.avatar_id::int as owner_avatar_id,
+           mine.role as my_role,
+           (select count(*)::int from server_members sm where sm.server_id = s.id) as members_count
+      from servers s
+      join users u on u.id = s.owner_id
+      left join server_members mine on mine.server_id = s.id and mine.user_id = $1`;
+
+  async function serverRowToPayload(row, viewerId) {
+    const chRows = (await db.query(
+      `select ch.id::int as id, ch.title, ch.description, ch.position,
+              (select count(*)::int from server_messages m where m.channel_id = ch.id) as messages_count,
+              lm.id::int as lm_id, lm.text as lm_text, lm.sender_id::int as lm_sender_id, lm.created_at as lm_created_at, lu.display_name as lm_sender_name,
+              coalesce(sr.last_read_message_id, 0)::int as last_read_message_id,
+              (case when mine.user_id is not null then
+                 (select count(*)::int from server_messages m where m.channel_id = ch.id and m.sender_id <> $2 and m.id > coalesce(sr.last_read_message_id, 0))
+               else 0 end) as unread
+         from server_channels ch
+         left join server_reads sr on sr.channel_id = ch.id and sr.user_id = $2
+         left join server_members mine on mine.server_id = ch.server_id and mine.user_id = $2
+         left join lateral (select m.id, m.text, m.sender_id, m.created_at from server_messages m where m.channel_id = ch.id order by m.id desc limit 1) lm on true
+         left join users lu on lu.id = lm.sender_id
+        where ch.server_id = $1
+        order by ch.position asc, ch.id asc`, [row.id, viewerId])).rows;
+    const channels = chRows.map((c) => ({
+      id: c.id, title: c.title, description: c.description || '', position: c.position, messagesCount: c.messages_count,
+      lastReadMessageId: c.last_read_message_id, unread: c.unread || 0,
+      lastMessage: c.lm_id ? { id: c.lm_id, text: c.lm_text, senderId: c.lm_sender_id, senderName: c.lm_sender_name || '', createdAt: iso(c.lm_created_at) } : null
+    }));
+    const myRole = row.my_role || null;
+    return {
+      id: row.id, title: row.title, description: row.description || '', color: row.color, inviteCode: row.invite_code,
+      owner: { id: row.owner_id, username: row.owner_username, displayName: row.owner_name, color: row.owner_color, avatarUrl: avatarUrl(row.owner_avatar_id) },
+      myRole, isMember: !!myRole, isOwner: row.owner_id === viewerId,
+      canManage: row.owner_id === viewerId || myRole === 'admin',
+      membersCount: row.members_count, channelsCount: channels.length, channels,
+      unread: channels.reduce((sum, c) => sum + (c.unread || 0), 0),
+      createdAt: iso(row.created_at)
+    };
+  }
+
+  async function listServers(viewerId, opts) {
+    opts = opts || {};
+    const params = [viewerId];
+    let where = '';
+    if (opts.q) { params.push('%' + escapeLike(opts.q) + '%'); where = ' where (lower(s.title) like $' + params.length + ' or lower(s.description) like $' + params.length + ')'; }
+    const r = await db.query(SERVER_SELECT + where + ' order by (mine.server_id is not null) desc, s.id desc limit 60', params);
+    const out = [];
+    for (const row of r.rows) out.push(await serverRowToPayload(row, viewerId));
+    return out;
+  }
+
+  async function getServerPayload(serverId, viewerId) {
+    const r = await db.query(SERVER_SELECT + ' where s.id = $2', [viewerId, serverId]);
+    return r.rows[0] ? serverRowToPayload(r.rows[0], viewerId) : null;
+  }
+
+  async function getServerRow(serverId) {
+    const r = await db.query('select id::int as id, title, description, color, owner_id::int as owner_id, invite_code, created_at from servers where id = $1', [serverId]);
+    return r.rows[0] || null;
+  }
+
+  async function findServerByInvite(code) {
+    const r = await db.query('select id::int as id, title, description, color, owner_id::int as owner_id, invite_code, created_at from servers where invite_code = $1', [code]);
+    return r.rows[0] || null;
+  }
+
+  async function getServerChannelRow(channelId) {
+    const r = await db.query(
+      `select ch.id::int as id, ch.server_id::int as server_id, ch.title, ch.description, ch.position, ch.created_at
+         from server_channels ch where ch.id = $1`, [channelId]);
+    return r.rows[0] || null;
+  }
+
+  async function createServer(ownerId, { title, description, color }) {
+    return db.tx(async (q) => {
+      let code = null;
+      for (let i = 0; i < 6 && !code; i++) {
+        const candidate = crypto.randomBytes(6).toString('base64url');
+        const ex = await q.query('select 1 from servers where invite_code = $1', [candidate]);
+        if (!ex.rows.length) code = candidate;
+      }
+      if (!code) code = crypto.randomBytes(10).toString('hex');
+      const ins = await q.query(
+        'insert into servers (title, description, color, owner_id, invite_code) values ($1, $2, $3, $4, $5) returning id::int as id',
+        [title, description || '', color, ownerId, code]);
+      const id = ins.rows[0].id;
+      await q.query("insert into server_members (server_id, user_id, role) values ($1, $2, 'owner')", [id, ownerId]);
+      await q.query("insert into server_channels (server_id, title, description, position) values ($1, $2, $3, 0)", [id, 'общий', 'Основной канал сервера']);
+      return id;
+    });
+  }
+
+  async function updateServer(serverId, patch) {
+    const sets = [];
+    const params = [serverId];
+    if (patch.title !== undefined) { params.push(patch.title); sets.push('title = $' + params.length); }
+    if (patch.description !== undefined) { params.push(patch.description); sets.push('description = $' + params.length); }
+    if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
+    if (!sets.length) return;
+    await db.query('update servers set ' + sets.join(', ') + ' where id = $1', params);
+  }
+
+  async function joinServer(serverId, userId) {
+    const ins = await db.query("insert into server_members (server_id, user_id, role) values ($1, $2, 'member') on conflict do nothing returning user_id", [serverId, userId]);
+    return ins.rows.length > 0;
+  }
+
+  async function removeServerMember(serverId, userId) {
+    const del = await db.query("delete from server_members where server_id = $1 and user_id = $2 and role <> 'owner' returning user_id", [serverId, userId]);
+    return del.rows.length > 0;
+  }
+
+  async function setServerMemberRole(serverId, userId, role) {
+    const upd = await db.query("update server_members set role = $3 where server_id = $1 and user_id = $2 and role <> 'owner' returning user_id", [serverId, userId, role]);
+    return upd.rows.length > 0;
+  }
+
+  async function createServerChannel(serverId, { title, description }) {
+    return db.tx(async (q) => {
+      const pos = await q.query('select coalesce(max(position), -1) + 1 as p from server_channels where server_id = $1', [serverId]);
+      const ins = await q.query(
+        'insert into server_channels (server_id, title, description, position) values ($1, $2, $3, $4) returning id::int as id',
+        [serverId, title, description || '', pos.rows[0].p]);
+      return ins.rows[0].id;
+    });
+  }
+
+  async function updateServerChannel(channelId, patch) {
+    const sets = [];
+    const params = [channelId];
+    if (patch.title !== undefined) { params.push(patch.title); sets.push('title = $' + params.length); }
+    if (patch.description !== undefined) { params.push(patch.description); sets.push('description = $' + params.length); }
+    if (!sets.length) return;
+    await db.query('update server_channels set ' + sets.join(', ') + ' where id = $1', params);
+  }
+
+  async function countServerChannels(serverId) {
+    const r = await db.query('select count(*)::int as n from server_channels where server_id = $1', [serverId]);
+    return r.rows[0].n;
+  }
+
+  async function deleteServerChannel(channelId) {
+    const del = await db.query('delete from server_channels where id = $1 returning id', [channelId]);
+    return del.rows.length > 0;
+  }
+
+  const SERVER_MESSAGE_SELECT =
+    `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.created_at,
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id
+       from server_messages m join users u on u.id = m.sender_id `;
+
+  function toServerMessage(row) {
+    return Object.assign(toMessage(row), { channelId: row.channel_id });
+  }
+
+  async function listServerMessages(channelId, opts) {
+    opts = opts || {};
+    const lim = Math.max(1, Math.min(100, Number(opts.limit) || 50));
+    if (opts.after) {
+      const r = await db.query(SERVER_MESSAGE_SELECT + 'where m.channel_id = $1 and m.id > $2 order by m.id asc limit $3', [channelId, opts.after, lim]);
+      return { messages: r.rows.map(toServerMessage), hasMore: false };
+    }
+    const params = [channelId];
+    let extra = '';
+    if (opts.before) { params.push(opts.before); extra = ' and m.id < $' + params.length; }
+    params.push(lim + 1);
+    const r = await db.query(SERVER_MESSAGE_SELECT + 'where m.channel_id = $1' + extra + ' order by m.id desc limit $' + params.length, params);
+    const hasMore = r.rows.length > lim;
+    return { messages: r.rows.slice(0, lim).reverse().map(toServerMessage), hasMore };
+  }
+
+  async function insertServerMessage(channelId, senderId, text) {
+    return db.tx(async (q) => {
+      const ins = await q.query(
+        'insert into server_messages (channel_id, sender_id, text) values ($1, $2, $3) returning id::int as id, channel_id::int as channel_id, sender_id::int as sender_id, text, created_at',
+        [channelId, senderId, text]);
+      const row = ins.rows[0];
+      await q.query(
+        `insert into server_reads (channel_id, user_id, last_read_message_id) values ($1, $2, $3)
+         on conflict (channel_id, user_id) do update set last_read_message_id = greatest(server_reads.last_read_message_id, excluded.last_read_message_id)`,
+        [channelId, senderId, row.id]);
+      const u = await q.query('select display_name as sender_name, username as sender_username, color as sender_color, avatar_id::int as sender_avatar_id from users where id = $1', [senderId]);
+      return toServerMessage(Object.assign({}, row, u.rows[0]));
+    });
+  }
+
+  async function markServerChannelRead(channelId, userId, messageId) {
+    return db.tx(async (q) => {
+      const maxRes = await q.query('select coalesce(max(id), 0)::int as max_id from server_messages where channel_id = $1', [channelId]);
+      const maxId = maxRes.rows[0].max_id;
+      let target = maxId;
+      if (messageId != null) target = Math.min(Math.max(0, Number(messageId) || 0), maxId);
+      const cur = await q.query('select last_read_message_id::int as last from server_reads where channel_id = $1 and user_id = $2', [channelId, userId]);
+      const next = Math.max(cur.rows[0] ? cur.rows[0].last : 0, target);
+      await q.query(
+        `insert into server_reads (channel_id, user_id, last_read_message_id) values ($1, $2, $3)
+         on conflict (channel_id, user_id) do update set last_read_message_id = greatest(server_reads.last_read_message_id, excluded.last_read_message_id)`,
+        [channelId, userId, next]);
+      return next;
+    });
+  }
+
+  /* ---------- Админ-панель ---------- */
+  async function adminStats() {
+    const r = await db.query(
+      `select (select count(*)::int from users) as users,
+              (select count(*)::int from users where is_admin) as admins,
+              (select count(*)::int from users where banned_at is not null) as banned,
+              (select count(*)::int from chats) as chats,
+              (select count(*)::int from messages) as messages,
+              (select count(*)::int from channels) as channels,
+              (select count(*)::int from channel_messages) as channel_messages,
+              (select count(*)::int from communities) as communities,
+              (select count(*)::int from servers) as servers,
+              (select count(*)::int from server_channels) as server_channels,
+              (select count(*)::int from server_messages) as server_messages`);
+    return r.rows[0];
+  }
+
+  async function adminListUsers(search) {
+    const q = normUsername(search).slice(0, 50);
+    const params = [];
+    let where = '';
+    if (q) {
+      params.push('%' + escapeLike(q) + '%');
+      where = ' where (u.username_lc like $1 or lower(u.display_name) like $1)';
+    }
+    const r = await db.query(
+      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.created_at, u.last_seen_at,
+              (select count(*)::int from messages m where m.sender_id = u.id) as messages_count
+         from users u${where}
+        order by (u.username_lc = 'azure') desc, u.is_admin desc, u.id asc
+        limit 200`, params);
+    return r.rows.map((row) => Object.assign(toUser(row), {
+      banned: !!row.banned_at, bannedAt: row.banned_at ? iso(row.banned_at) : null,
+      online: !!isOnline(row.id), messagesCount: row.messages_count
+    }));
+  }
+
+  async function adminSetUserFlags(userId, patch) {
+    const sets = [];
+    const params = [userId];
+    if (patch.isAdmin !== undefined) { params.push(!!patch.isAdmin); sets.push('is_admin = $' + params.length); }
+    if (patch.banned !== undefined) { sets.push('banned_at = ' + (patch.banned ? 'now()' : 'null')); }
+    if (!sets.length) return null;
+    const r = await db.query('update users set ' + sets.join(', ') + ' where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, banned_at, created_at, last_seen_at', params);
+    if (!r.rows.length) return null;
+    const row = r.rows[0];
+    return Object.assign(toUser(row), { banned: !!row.banned_at, bannedAt: row.banned_at ? iso(row.banned_at) : null });
+  }
+
+  async function adminListContent() {
+    const channels = (await db.query(
+      `select c.id::int as id, c.title, c.color, c.created_at, u.username as owner_username, u.display_name as owner_name,
+              (select count(*)::int from channel_subscribers cs where cs.channel_id = c.id) as items_count,
+              (select count(*)::int from channel_messages m where m.channel_id = c.id) as messages_count
+         from channels c join users u on u.id = c.owner_id order by c.id desc limit 200`)).rows;
+    const communities = (await db.query(
+      `select m.id::int as id, m.title, m.color, m.created_at, u.username as owner_username, u.display_name as owner_name,
+              (select count(*)::int from community_members cm where cm.community_id = m.id) as items_count,
+              (select count(*)::int from chats ch where ch.community_id = m.id) as messages_count
+         from communities m join users u on u.id = m.owner_id order by m.id desc limit 200`)).rows;
+    const servers = (await db.query(
+      `select s.id::int as id, s.title, s.color, s.created_at, s.invite_code, u.username as owner_username, u.display_name as owner_name,
+              (select count(*)::int from server_members sm where sm.server_id = s.id) as items_count,
+              (select count(*)::int from server_messages msg join server_channels ch on ch.id = msg.channel_id where ch.server_id = s.id) as messages_count,
+              (select count(*)::int from server_channels ch where ch.server_id = s.id) as channels_count
+         from servers s join users u on u.id = s.owner_id order by s.id desc limit 200`)).rows;
+    const fmt = (r) => ({
+      id: r.id, title: r.title, color: r.color, createdAt: iso(r.created_at),
+      owner: { username: r.owner_username, displayName: r.owner_name },
+      itemsCount: r.items_count, messagesCount: r.messages_count, channelsCount: r.channels_count, inviteCode: r.invite_code || null
+    });
+    return { channels: channels.map(fmt), communities: communities.map(fmt), servers: servers.map(fmt) };
+  }
+
   /* ---------- Поиск ---------- */
   async function searchAll(userId, queryText) {
     const q = normUsername(queryText).slice(0, 60);
@@ -630,8 +940,12 @@ function createRepo(db) {
     listChannels, getChannelPayload, getChannelRow, channelSubscriberIds, createChannel, updateChannel, subscribeChannel, unsubscribeChannel,
     listChannelMessages, insertChannelMessage, markChannelRead,
     communityRole, communityMemberIds, listCommunities, getCommunityPayload, getCommunityRow, listCommunityMembers, createCommunity, updateCommunity, joinCommunity, removeCommunityMember, createCommunityChat, addCommunityChatMember, removeCommunityChat,
+    serverRole, serverMemberIds, listServerMembers, listServers, getServerPayload, getServerRow, findServerByInvite, getServerChannelRow,
+    createServer, updateServer, joinServer, removeServerMember, setServerMemberRole, createServerChannel, updateServerChannel, countServerChannels, deleteServerChannel,
+    listServerMessages, insertServerMessage, markServerChannelRead,
+    adminStats, adminListUsers, adminSetUserFlags, adminListContent,
     searchAll
   };
 }
 
-module.exports = { createRepo, COLORS, normUsername, avatarUrl, colorForId, USERNAME_SRC };
+module.exports = { createRepo, COLORS, normUsername, avatarUrl, colorForId, USERNAME_SRC, ADMIN_LOGINS };

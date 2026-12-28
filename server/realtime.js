@@ -1,13 +1,17 @@
 'use strict';
-// WebSocket-хаб: присутствие «в сети», индикатор набора текста и рассылка событий.
+// WebSocket-хаб: присутствие «в сети», индикатор набора текста, рассылка событий
+// и сигналинг звонков (аудио, видео и текстовый звонок).
 
+const crypto = require('node:crypto');
 const { WebSocketServer } = require('ws');
 const auth = require('./auth');
 
 function createHub({ server, db, repo }) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
   const conns = new Map(); // userId -> Set<ws>
   const typingSeen = new WeakMap();
+  const calls = new Map(); // callId -> объект звонка
+  const userCall = new Map(); // userId -> callId
 
   function onlineIds() {
     const out = [];
@@ -29,6 +33,126 @@ function createHub({ server, db, repo }) {
     });
   }
   function broadcastAll(payload) { conns.forEach((set) => set.forEach((ws) => send(ws, payload))); }
+
+  function disconnectUser(userId) {
+    userCall.delete(userId);
+    const set = conns.get(userId);
+    if (!set) return;
+    conns.delete(userId);
+    set.forEach((ws) => { try { ws.terminate(); } catch (_) { /* уже закрыт */ } });
+  }
+
+  /* ---------- Звонки: аудио, видео и текстовый звонок ---------- */
+  const CALL_TYPES = ['audio', 'video', 'text'];
+  const RING_TIMEOUT_MS = 45000;
+
+  function publicPeer(u) {
+    return {
+      id: u.id, username: u.username, displayName: u.display_name, color: u.color,
+      avatarUrl: u.avatar_id ? '/api/avatars/' + u.avatar_id : null
+    };
+  }
+
+  function callForUser(call, userId) {
+    const outgoing = call.fromId === userId;
+    return {
+      id: call.id, type: call.type, state: call.state, direction: outgoing ? 'outgoing' : 'incoming',
+      peer: outgoing ? call.to : call.from,
+      startedAt: call.startedAt ? new Date(call.startedAt).toISOString() : null,
+      createdAt: new Date(call.createdAt).toISOString()
+    };
+  }
+
+  function endCall(callId, reason) {
+    const call = calls.get(callId);
+    if (!call) return;
+    if (call.timer) { clearTimeout(call.timer); call.timer = null; }
+    call.state = 'ended';
+    calls.delete(callId);
+    if (userCall.get(call.fromId) === callId) userCall.delete(call.fromId);
+    if (userCall.get(call.toId) === callId) userCall.delete(call.toId);
+    broadcastToUsers([call.fromId, call.toId], { type: 'call:ended', callId, reason: reason || 'ended' });
+  }
+
+  async function handleCallMessage(ws, msg) {
+    const userId = ws.user.id;
+    const type = msg.type;
+
+    if (type === 'call:invite') {
+      const to = Number(msg.to);
+      const callType = CALL_TYPES.includes(msg.callType) ? msg.callType : 'audio';
+      if (!Number.isInteger(to) || to <= 0 || to === userId) { send(ws, { type: 'call:error', code: 'bad_call', message: 'Не удалось начать звонок.' }); return; }
+      if (userCall.has(userId)) { send(ws, { type: 'call:error', code: 'busy', message: 'Вы уже участвуете в звонке.' }); return; }
+      if (!isOnline(to)) { send(ws, { type: 'call:unavailable', to, reason: 'offline' }); return; }
+      if (userCall.has(to)) { send(ws, { type: 'call:unavailable', to, reason: 'busy' }); return; }
+      const r = await db.query('select id::int as id, username, display_name, color, avatar_id::int as avatar_id from users where id = $1 and banned_at is null', [to]);
+      const row = r.rows[0];
+      if (!row) { send(ws, { type: 'call:unavailable', to, reason: 'offline' }); return; }
+      const callId = crypto.randomBytes(9).toString('base64url');
+      const call = {
+        id: callId, type: callType, fromId: userId, toId: to,
+        from: publicPeer(ws.user), to: publicPeer(row),
+        state: 'ringing', createdAt: Date.now(), startedAt: null, messages: [], seq: 0, timer: null
+      };
+      call.timer = setTimeout(() => endCall(callId, 'no_answer'), RING_TIMEOUT_MS);
+      calls.set(callId, call);
+      userCall.set(userId, callId);
+      userCall.set(to, callId);
+      send(ws, { type: 'call:ringing', callId, call: callForUser(call, userId) });
+      broadcastToUsers([to], { type: 'call:incoming', call: Object.assign(callForUser(call, to), { from: call.from }) });
+      return;
+    }
+
+    const call = msg.callId ? calls.get(String(msg.callId)) : null;
+    if (!call) return;
+
+    if (type === 'call:accept') {
+      if (call.toId !== userId || call.state !== 'ringing') return;
+      if (call.timer) { clearTimeout(call.timer); call.timer = null; }
+      call.state = 'active';
+      call.startedAt = Date.now();
+      broadcastToUsers([call.toId], { type: 'call:accepted', callId: call.id, call: callForUser(call, call.toId) });
+      broadcastToUsers([call.fromId], { type: 'call:accepted', callId: call.id, call: callForUser(call, call.fromId) });
+      return;
+    }
+
+    if (type === 'call:decline') {
+      if (call.toId === userId) endCall(call.id, 'declined');
+      else if (call.fromId === userId) endCall(call.id, 'cancelled');
+      return;
+    }
+
+    if (type === 'call:end') {
+      if (call.fromId === userId || call.toId === userId) endCall(call.id, 'ended');
+      return;
+    }
+
+    if (type === 'call:signal') {
+      if (call.state !== 'active') return;
+      if (call.fromId !== userId && call.toId !== userId) return;
+      const other = call.fromId === userId ? call.toId : call.fromId;
+      broadcastToUsers([other], { type: 'call:signal', callId: call.id, data: msg.data });
+      return;
+    }
+
+    if (type === 'call:text') {
+      if (call.type !== 'text' || call.state !== 'active') return;
+      if (call.fromId !== userId && call.toId !== userId) return;
+      const text = typeof msg.text === 'string' ? msg.text.replace(/\r\n/g, '\n').trim().slice(0, 4000) : '';
+      if (!text) return;
+      call.seq += 1;
+      const message = { id: call.seq, fromId: userId, text, createdAt: new Date().toISOString() };
+      call.messages.push(message);
+      if (call.messages.length > 500) call.messages.shift();
+      broadcastToUsers([call.fromId, call.toId], { type: 'call:text', callId: call.id, message });
+      return;
+    }
+
+    if (type === 'call:history') {
+      if (call.fromId !== userId && call.toId !== userId) return;
+      send(ws, { type: 'call:history', callId: call.id, messages: call.messages });
+    }
+  }
 
   async function touchLastSeen(userId) {
     try { await db.query('update users set last_seen_at = now() where id = $1', [userId]); }
@@ -58,6 +182,11 @@ function createHub({ server, db, repo }) {
 
       if (msg.type === 'ping') { send(ws, { type: 'pong', t: Date.now() }); return; }
 
+      if (typeof msg.type === 'string' && msg.type.indexOf('call:') === 0) {
+        try { await handleCallMessage(ws, msg); } catch (err) { console.error('[ws] звонок:', err.message); }
+        return;
+      }
+
       if (msg.type === 'typing') {
         const chatId = Number(msg.chatId);
         const typing = !!msg.typing;
@@ -80,6 +209,8 @@ function createHub({ server, db, repo }) {
       s.delete(ws);
       if (s.size === 0) {
         conns.delete(userId);
+        const activeCallId = userCall.get(userId);
+        if (activeCallId) endCall(activeCallId, 'peer_offline');
         broadcastAll({ type: 'presence', userId, online: false, lastSeenAt: new Date().toISOString() });
         touchLastSeen(userId);
       }
@@ -119,12 +250,15 @@ function createHub({ server, db, repo }) {
   async function close() {
     clearInterval(heartbeat);
     server.removeListener('upgrade', onUpgrade);
+    calls.forEach((call) => { if (call.timer) clearTimeout(call.timer); });
+    calls.clear();
+    userCall.clear();
     wss.clients.forEach((ws) => { try { ws.terminate(); } catch (_) { /* уже закрыт */ } });
     await new Promise((resolve) => wss.close(() => resolve()));
     conns.clear();
   }
 
-  return { isOnline, onlineIds, broadcastToUsers, broadcastAll, close };
+  return { isOnline, onlineIds, broadcastToUsers, broadcastAll, disconnectUser, close };
 }
 
 module.exports = { createHub };

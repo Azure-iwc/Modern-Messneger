@@ -110,3 +110,55 @@ create index if not exists community_members_user_idx on community_members(user_
 alter table chats add column if not exists avatar_id bigint references avatars(id) on delete set null;
 alter table chats add column if not exists community_id bigint references communities(id) on delete set null;
 create index if not exists chats_community_idx on chats(community_id);
+
+-- Администраторы приложения и блокировка пользователей
+alter table users add column if not exists is_admin boolean not null default false;
+alter table users add column if not exists banned_at timestamptz;
+-- Логин #azure — владелец и администратор мессенджера с самого начала
+update users set is_admin = true where username_lc = 'azure';
+
+-- Серверы (как в Discord): участники, текстовые каналы и сообщения
+create table if not exists servers (
+  id bigint generated always as identity primary key,
+  title text not null,
+  description text not null default '',
+  color text not null,
+  owner_id bigint not null references users(id) on delete cascade,
+  invite_code text not null unique,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists server_members (
+  server_id bigint not null references servers(id) on delete cascade,
+  user_id bigint not null references users(id) on delete cascade,
+  role text not null default 'member' check (role in ('owner', 'admin', 'member')),
+  joined_at timestamptz not null default now(),
+  primary key (server_id, user_id)
+);
+create index if not exists server_members_user_idx on server_members(user_id);
+
+create table if not exists server_channels (
+  id bigint generated always as identity primary key,
+  server_id bigint not null references servers(id) on delete cascade,
+  title text not null,
+  description text not null default '',
+  position integer not null default 0,
+  created_at timestamptz not null default now()
+);
+create index if not exists server_channels_server_idx on server_channels(server_id);
+
+create table if not exists server_messages (
+  id bigint generated always as identity primary key,
+  channel_id bigint not null references server_channels(id) on delete cascade,
+  sender_id bigint not null references users(id) on delete cascade,
+  text text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists server_messages_channel_idx on server_messages(channel_id, id);
+
+create table if not exists server_reads (
+  channel_id bigint not null references server_channels(id) on delete cascade,
+  user_id bigint not null references users(id) on delete cascade,
+  last_read_message_id bigint not null default 0,
+  primary key (channel_id, user_id)
+);

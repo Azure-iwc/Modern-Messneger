@@ -5,7 +5,7 @@
 const path = require('node:path');
 const express = require('express');
 const auth = require('./auth');
-const { COLORS } = require('./repo');
+const { COLORS, ADMIN_LOGINS } = require('./repo');
 
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const MAX_MESSAGE = 4000;
@@ -134,6 +134,7 @@ function createApp({ db, repo, hub }) {
     const row = await repo.findByUsername(username);
     const ok = row ? await auth.verifyPassword(password, row.password_hash) : false;
     if (!ok) return fail(res, 401, 'bad_credentials', 'Неверный логин или пароль.');
+    if (row.banned_at) return fail(res, 403, 'banned', 'Аккаунт заблокирован администратором Modern messenger.');
     const token = await auth.createSession(db, row.id);
     auth.setSessionCookie(req, res, token);
     res.json({ user: publicUser(row) });
@@ -638,6 +639,374 @@ function createApp({ db, repo, hub }) {
   }
   api.post('/communities/:id/avatar', auth.requireAuth, rawUpload, ah(async (req, res) => { await communityAvatarRoute(req, res, false); }));
   api.delete('/communities/:id/avatar', auth.requireAuth, ah(async (req, res) => { await communityAvatarRoute(req, res, true); }));
+
+  /* ---------- Серверы (как в Discord) ---------- */
+  async function broadcastServerToMembers(serverId, type) {
+    const ids = await repo.serverMemberIds(serverId);
+    for (const uid of ids) {
+      const server = await repo.getServerPayload(serverId, uid);
+      if (server) hub.broadcastToUsers([uid], { type, server });
+    }
+    return ids;
+  }
+
+  async function notifyServerRemoved(serverId, userIds) {
+    hub.broadcastToUsers(userIds, { type: 'server:removed', serverId });
+  }
+
+  async function serverCanManage(serverId, user) {
+    if (user.is_admin) return true;
+    const row = await repo.getServerRow(serverId);
+    if (!row) return false;
+    if (row.owner_id === user.id) return true;
+    return (await repo.serverRole(serverId, user.id)) === 'admin';
+  }
+
+  api.get('/servers', auth.requireAuth, ah(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 60) : '';
+    const servers = await repo.listServers(req.user.id, q ? { q } : {});
+    res.json({ servers, total: servers.length });
+  }));
+
+  api.post('/servers', auth.requireAuth, ah(async (req, res) => {
+    const b = req.body || {};
+    const title = typeof b.title === 'string' ? b.title.trim().replace(/\s+/g, ' ') : '';
+    if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название сервера: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+    const description = typeof b.description === 'string' ? b.description.trim() : '';
+    if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание сервера: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
+    const serverId = await repo.createServer(req.user.id, { title, description, color: pickColor(b.color) });
+    const server = await repo.getServerPayload(serverId, req.user.id);
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.status(201).json({ server });
+  }));
+
+  api.post('/servers/join', auth.requireAuth, ah(async (req, res) => {
+    const code = typeof (req.body || {}).code === 'string' ? req.body.code.trim() : '';
+    if (!code || code.length > 64) return fail(res, 400, 'validation', 'Введите код или ссылку-приглашение.', 'code');
+    const row = await repo.findServerByInvite(code);
+    if (!row) return fail(res, 404, 'server_not_found', 'Сервер с таким кодом не найден.');
+    const already = await repo.serverRole(row.id, req.user.id);
+    const added = already ? false : await repo.joinServer(row.id, req.user.id);
+    if (added) {
+      hub.broadcastToUsers([req.user.id], { type: 'server:new', server: await repo.getServerPayload(row.id, req.user.id) });
+      await broadcastServerToMembers(row.id, 'server:update');
+    }
+    const server = await repo.getServerPayload(row.id, req.user.id);
+    res.status(added ? 201 : 200).json({ server, added });
+  }));
+
+  api.get('/servers/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const server = id ? await repo.getServerPayload(id, req.user.id) : null;
+    if (!server) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (server.isMember) server.members = await repo.listServerMembers(id);
+    res.json({ server });
+  }));
+
+  api.post('/servers/:id/join', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    const already = await repo.serverRole(id, req.user.id);
+    const added = already ? false : await repo.joinServer(id, req.user.id);
+    if (added) {
+      hub.broadcastToUsers([req.user.id], { type: 'server:new', server: await repo.getServerPayload(id, req.user.id) });
+      await broadcastServerToMembers(id, 'server:update');
+    }
+    const server = await repo.getServerPayload(id, req.user.id);
+    if (server && server.isMember) server.members = await repo.listServerMembers(id);
+    res.status(added ? 201 : 200).json({ server, added });
+  }));
+
+  api.post('/servers/:id/leave', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    const role = await repo.serverRole(id, req.user.id);
+    if (!role) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (role === 'owner') return fail(res, 400, 'owner_cannot_leave', 'Вы владелец сервера — покинуть его нельзя. Сервер можно удалить.');
+    await repo.removeServerMember(id, req.user.id);
+    hub.broadcastToUsers([req.user.id], { type: 'server:removed', serverId: id });
+    await broadcastServerToMembers(id, 'server:update');
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  api.patch('/servers/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (!(await serverCanManage(id, req.user))) return fail(res, 403, 'forbidden', 'Менять сервер могут владелец и администраторы сервера.');
+    const b = req.body || {};
+    const patch = {};
+    if (b.title !== undefined) {
+      const title = typeof b.title === 'string' ? b.title.trim().replace(/\s+/g, ' ') : '';
+      if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название сервера: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+      patch.title = title;
+    }
+    if (b.description !== undefined) {
+      const description = typeof b.description === 'string' ? b.description.trim() : '';
+      if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание сервера: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
+      patch.description = description;
+    }
+    if (b.color !== undefined) patch.color = pickColor(b.color);
+    if (!Object.keys(patch).length) return fail(res, 400, 'validation', 'Нечего сохранять.');
+    await repo.updateServer(id, patch);
+    await broadcastServerToMembers(id, 'server:update');
+    hub.broadcastAll({ type: 'catalog:update' });
+    const server = await repo.getServerPayload(id, req.user.id);
+    if (server && server.isMember) server.members = await repo.listServerMembers(id);
+    res.json({ server });
+  }));
+
+  api.delete('/servers/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (row.owner_id !== req.user.id && !req.user.is_admin) return fail(res, 403, 'forbidden', 'Удалить сервер может только его владелец.');
+    const ids = await repo.serverMemberIds(id);
+    await db.query('delete from servers where id = $1', [id]);
+    await notifyServerRemoved(id, ids);
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  api.post('/servers/:id/channels', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (!(await serverCanManage(id, req.user))) return fail(res, 403, 'forbidden', 'Создавать каналы могут владелец и администраторы сервера.');
+    const b = req.body || {};
+    const title = typeof b.title === 'string' ? b.title.trim().replace(/\s+/g, ' ').replace(/^#+/, '').trim() : '';
+    if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название канала: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+    const description = typeof b.description === 'string' ? b.description.trim() : '';
+    if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание канала: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
+    const channelId = await repo.createServerChannel(id, { title, description });
+    await broadcastServerToMembers(id, 'server:update');
+    hub.broadcastAll({ type: 'catalog:update' });
+    const server = await repo.getServerPayload(id, req.user.id);
+    res.status(201).json({ server, channelId });
+  }));
+
+  api.patch('/servers/channels/:cid', auth.requireAuth, ah(async (req, res) => {
+    const ch = await repo.getServerChannelRow(toId(req.params.cid));
+    if (!ch) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (!(await serverCanManage(ch.server_id, req.user))) return fail(res, 403, 'forbidden', 'Менять каналы могут владелец и администраторы сервера.');
+    const b = req.body || {};
+    const patch = {};
+    if (b.title !== undefined) {
+      const title = typeof b.title === 'string' ? b.title.trim().replace(/\s+/g, ' ').replace(/^#+/, '').trim() : '';
+      if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название канала: от 1 до ' + MAX_TITLE + ' символов.', 'title');
+      patch.title = title;
+    }
+    if (b.description !== undefined) {
+      const description = typeof b.description === 'string' ? b.description.trim() : '';
+      if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание канала: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
+      patch.description = description;
+    }
+    if (!Object.keys(patch).length) return fail(res, 400, 'validation', 'Нечего сохранять.');
+    await repo.updateServerChannel(ch.id, patch);
+    await broadcastServerToMembers(ch.server_id, 'server:update');
+    res.json({ ok: true });
+  }));
+
+  api.delete('/servers/channels/:cid', auth.requireAuth, ah(async (req, res) => {
+    const ch = await repo.getServerChannelRow(toId(req.params.cid));
+    if (!ch) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (!(await serverCanManage(ch.server_id, req.user))) return fail(res, 403, 'forbidden', 'Удалять каналы могут владелец и администраторы сервера.');
+    if ((await repo.countServerChannels(ch.server_id)) <= 1) return fail(res, 400, 'last_channel', 'В сервере должен остаться хотя бы один канал.');
+    await repo.deleteServerChannel(ch.id);
+    const ids = await repo.serverMemberIds(ch.server_id);
+    for (const uid of ids) {
+      const server = await repo.getServerPayload(ch.server_id, uid);
+      hub.broadcastToUsers([uid], { type: 'server:update', server, removedChannelId: ch.id });
+    }
+    res.json({ ok: true, removedChannelId: ch.id });
+  }));
+
+  api.get('/servers/channels/:cid/messages', auth.requireAuth, ah(async (req, res) => {
+    const ch = await repo.getServerChannelRow(toId(req.params.cid));
+    if (!ch) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (!(await repo.serverRole(ch.server_id, req.user.id))) return fail(res, 403, 'forbidden', 'Вы не участник этого сервера.');
+    const q = req.query || {};
+    res.json(await repo.listServerMessages(ch.id, { before: toId(q.before), after: toId(q.after), limit: toId(q.limit) || 50 }));
+  }));
+
+  api.post('/servers/channels/:cid/messages', auth.requireAuth, ah(async (req, res) => {
+    const ch = await repo.getServerChannelRow(toId(req.params.cid));
+    if (!ch) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (!(await repo.serverRole(ch.server_id, req.user.id))) return fail(res, 403, 'forbidden', 'Писать в канале могут только участники сервера.');
+    const raw = (req.body || {}).text;
+    const text = typeof raw === 'string' ? raw.replace(/\r\n/g, '\n').trim() : '';
+    if (!text) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
+    if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинное сообщение — до ' + MAX_MESSAGE + ' символов.', 'text');
+    const message = await repo.insertServerMessage(ch.id, req.user.id, text);
+    const ids = await repo.serverMemberIds(ch.server_id);
+    for (const uid of ids) {
+      const server = await repo.getServerPayload(ch.server_id, uid);
+      if (server) hub.broadcastToUsers([uid], { type: 'server:message', serverId: ch.server_id, channelId: ch.id, message, server });
+    }
+    res.status(201).json({ message });
+  }));
+
+  api.post('/servers/channels/:cid/read', auth.requireAuth, ah(async (req, res) => {
+    const ch = await repo.getServerChannelRow(toId(req.params.cid));
+    if (!ch) return fail(res, 404, 'not_found', 'Канал не найден.');
+    if (!(await repo.serverRole(ch.server_id, req.user.id))) return fail(res, 403, 'forbidden', 'Вы не участник этого сервера.');
+    const lastReadMessageId = await repo.markServerChannelRead(ch.id, req.user.id, toId((req.body || {}).messageId));
+    const server = await repo.getServerPayload(ch.server_id, req.user.id);
+    hub.broadcastToUsers([req.user.id], { type: 'server:update', server });
+    res.json({ lastReadMessageId, server });
+  }));
+
+  api.post('/servers/:id/members', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (!(await serverCanManage(id, req.user))) return fail(res, 403, 'forbidden', 'Добавлять участников могут владелец и администраторы сервера.');
+    const rawIds = Array.isArray((req.body || {}).userIds) ? req.body.userIds : [];
+    const ids = Array.from(new Set(rawIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)));
+    if (!ids.length) return fail(res, 400, 'validation', 'Выберите хотя бы одного пользователя.', 'userIds');
+    if (ids.length > 50) return fail(res, 400, 'validation', 'За раз можно добавить не больше 50 участников.', 'userIds');
+    const existing = await repo.existingUserIds(ids);
+    if (existing.length !== ids.length) return fail(res, 400, 'validation', 'Один из выбранных пользователей не найден.', 'userIds');
+    let added = 0;
+    for (const uid of ids) {
+      const ok = await repo.joinServer(id, uid);
+      if (ok) {
+        added++;
+        hub.broadcastToUsers([uid], { type: 'server:new', server: await repo.getServerPayload(id, uid) });
+        hub.broadcastToUsers([uid], { type: 'catalog:update' });
+      }
+    }
+    if (added) await broadcastServerToMembers(id, 'server:update');
+    const server = await repo.getServerPayload(id, req.user.id);
+    if (server && server.isMember) server.members = await repo.listServerMembers(id);
+    res.json({ server, added });
+  }));
+
+  api.post('/servers/:id/members/:uid/role', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const uid = toId(req.params.uid);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row || !uid) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (row.owner_id !== req.user.id && !req.user.is_admin) return fail(res, 403, 'forbidden', 'Назначать администраторов может только владелец сервера.');
+    if (uid === row.owner_id) return fail(res, 400, 'owner_protected', 'Роль владельца сервера изменить нельзя.');
+    const role = (req.body || {}).role === 'admin' ? 'admin' : 'member';
+    if (!(await repo.setServerMemberRole(id, uid, role))) return fail(res, 404, 'not_found', 'Участник не найден.');
+    await broadcastServerToMembers(id, 'server:update');
+    const server = await repo.getServerPayload(id, req.user.id);
+    if (server && server.isMember) server.members = await repo.listServerMembers(id);
+    res.json({ server });
+  }));
+
+  api.delete('/servers/:id/members/:uid', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const uid = toId(req.params.uid);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row || !uid) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    if (row.owner_id === uid) return fail(res, 400, 'owner_protected', 'Владельца сервера нельзя исключить.');
+    const myRole = req.user.is_admin ? 'owner' : (row.owner_id === req.user.id ? 'owner' : await repo.serverRole(id, req.user.id));
+    if (!myRole) return fail(res, 403, 'forbidden', 'Недостаточно прав.');
+    const targetRole = await repo.serverRole(id, uid);
+    if (!targetRole) return fail(res, 404, 'not_found', 'Участник не найден.');
+    if (targetRole === 'admin' && myRole !== 'owner' && req.user.id !== uid) return fail(res, 403, 'forbidden', 'Исключить администратора сервера может только его владелец.');
+    if (myRole !== 'owner' && myRole !== 'admin') return fail(res, 403, 'forbidden', 'Недостаточно прав.');
+    await repo.removeServerMember(id, uid);
+    hub.broadcastToUsers([uid], { type: 'server:removed', serverId: id });
+    await broadcastServerToMembers(id, 'server:update');
+    const server = await repo.getServerPayload(id, req.user.id);
+    if (server && server.isMember) server.members = await repo.listServerMembers(id);
+    res.json({ server });
+  }));
+
+  /* ---------- Админ-панель ---------- */
+  function requireAdmin(req, res, next) {
+    if (!req.user) return res.status(401).json({ error: { code: 'unauthorized', message: 'Нужно войти в аккаунт' } });
+    if (!req.user.is_admin) return res.status(403).json({ error: { code: 'forbidden', message: 'Раздел доступен только администраторам.' } });
+    next();
+  }
+
+  api.get('/admin/stats', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const stats = await repo.adminStats();
+    stats.online = hub.onlineIds().length;
+    res.json({ stats });
+  }));
+
+  api.get('/admin/users', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 50) : '';
+    res.json({ users: await repo.adminListUsers(q) });
+  }));
+
+  api.post('/admin/users/:id/admin', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const target = id ? await repo.getUserById(id) : null;
+    if (!target) return fail(res, 404, 'user_not_found', 'Пользователь не найден.');
+    const isAdmin = !!(req.body || {}).isAdmin;
+    if (id === req.user.id && !isAdmin) return fail(res, 400, 'self_demote', 'Нельзя снять права администратора с самого себя.');
+    if (!isAdmin && ADMIN_LOGINS.includes(target.username)) return fail(res, 400, 'protected_admin', 'С этого аккаунта нельзя снять права администратора.');
+    const user = await repo.adminSetUserFlags(id, { isAdmin });
+    hub.broadcastAll({ type: 'profile:update', user });
+    res.json({ user });
+  }));
+
+  api.post('/admin/users/:id/ban', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const target = id ? await repo.getUserById(id) : null;
+    if (!target) return fail(res, 404, 'user_not_found', 'Пользователь не найден.');
+    if (id === req.user.id) return fail(res, 400, 'self_ban', 'Нельзя заблокировать самого себя.');
+    if (target.is_admin) return fail(res, 400, 'admin_protected', 'Сначала снимите права администратора с этого пользователя.');
+    const banned = !!(req.body || {}).banned;
+    const user = await repo.adminSetUserFlags(id, { banned });
+    if (banned) {
+      await db.query('delete from sessions where user_id = $1', [id]);
+      hub.disconnectUser(id);
+      hub.broadcastAll({ type: 'presence', userId: id, online: false, lastSeenAt: new Date().toISOString() });
+    }
+    res.json({ user });
+  }));
+
+  api.get('/admin/content', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    res.json(await repo.adminListContent());
+  }));
+
+  api.delete('/admin/channels/:id', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getChannelRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Канал не найден.');
+    const subs = await repo.channelSubscriberIds(id);
+    await db.query('delete from channels where id = $1', [id]);
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    hub.broadcastToUsers(subs, { type: 'channel:removed', channelId: id });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  api.delete('/admin/communities/:id', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getCommunityRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сообщество не найдено.');
+    const memberIdsList = await repo.communityMemberIds(id);
+    const chatIds = await communityChatIds(id);
+    await db.query('update chats set community_id = null where community_id = $1', [id]);
+    await db.query('delete from communities where id = $1', [id]);
+    await repo.deleteAvatarIfUnused(row.avatar_id);
+    for (const chatId of chatIds) await broadcastChatToAllMembers(chatId, 'chat:update');
+    hub.broadcastToUsers(memberIdsList, { type: 'community:removed', communityId: id });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
+
+  api.delete('/admin/servers/:id', auth.requireAuth, requireAdmin, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const row = id ? await repo.getServerRow(id) : null;
+    if (!row) return fail(res, 404, 'not_found', 'Сервер не найден.');
+    const ids = await repo.serverMemberIds(id);
+    await db.query('delete from servers where id = $1', [id]);
+    hub.broadcastToUsers(ids, { type: 'server:removed', serverId: id });
+    hub.broadcastAll({ type: 'catalog:update' });
+    res.json({ ok: true });
+  }));
 
   /* ---------- Поиск ---------- */
   api.get('/search', auth.requireAuth, ah(async (req, res) => {

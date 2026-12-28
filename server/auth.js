@@ -81,9 +81,9 @@ async function createSession(db, userId) {
 async function userByToken(db, token) {
   if (!token) return null;
   const r = await db.query(
-    `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.created_at, u.last_seen_at
+    `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.created_at, u.last_seen_at
        from sessions s join users u on u.id = s.user_id
-      where s.token_hash = $1 and s.expires_at > now()`, [hashToken(token)]);
+      where s.token_hash = $1 and s.expires_at > now() and u.banned_at is null`, [hashToken(token)]);
   return r.rows[0] || null;
 }
 
