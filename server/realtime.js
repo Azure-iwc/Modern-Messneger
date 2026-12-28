@@ -159,6 +159,26 @@ function createHub({ server, db, repo }) {
     catch (err) { console.error('[ws] не удалось обновить last_seen_at:', err.message); }
   }
 
+  /* ---------- P2P-передача файлов: сервер только пересылает сигналы (SDP/ICE/запросы) ---------- */
+  // Сами файлы через сервер не проходят: они идут напрямую между устройствами по WebRTC DataChannel.
+  const p2pSeen = new WeakMap();
+  function handleP2PMessage(ws, msg) {
+    const userId = ws.user.id;
+    const to = Number(msg.to);
+    if (!Number.isInteger(to) || to <= 0 || to === userId) return;
+    const data = msg.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    let str;
+    try { str = JSON.stringify(data); } catch (_) { return; }
+    if (str.length > 60 * 1024) return; // только сигнальные данные, не файлы
+    const now = Date.now();
+    let seen = p2pSeen.get(ws);
+    if (!seen || seen.resetAt <= now) { seen = { count: 0, resetAt: now + 10000 }; p2pSeen.set(ws, seen); }
+    if (++seen.count > 400) return; // защита от флуда
+    if (!isOnline(to)) return;
+    broadcastToUsers([to], { type: 'p2p', from: userId, data });
+  }
+
   wss.on('connection', (ws) => {
     const userId = ws.user.id;
     let set = conns.get(userId);
@@ -186,6 +206,8 @@ function createHub({ server, db, repo }) {
         try { await handleCallMessage(ws, msg); } catch (err) { console.error('[ws] звонок:', err.message); }
         return;
       }
+
+      if (msg.type === 'p2p') { handleP2PMessage(ws, msg); return; }
 
       if (msg.type === 'typing') {
         const chatId = Number(msg.chatId);

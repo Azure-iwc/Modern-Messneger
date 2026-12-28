@@ -12,6 +12,24 @@ const MAX_MESSAGE = 4000;
 const MAX_TITLE = 60;
 const MAX_DESCRIPTION = 300;
 const MAX_AVATAR = 512 * 1024; // 512 КБ
+const ATTACH_KINDS = ['image', 'video', 'file', 'sticker'];
+const MAX_ATTACH_SIZE = 2 * 1024 * 1024 * 1024; // 2 ГБ — сам файл на сервер не попадает
+
+// Вложение сообщения: на сервере хранятся только метаданные. Файл остаётся у отправителя
+// и передаётся получателю напрямую (P2P), поэтому размер ограничен только здравым смыслом.
+function validateAttachment(raw) {
+  if (raw === undefined || raw === null) return { ok: true, attachment: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, message: 'Некорректное вложение.' };
+  const id = typeof raw.id === 'string' && /^[a-f0-9]{16,64}$/i.test(raw.id) ? raw.id.toLowerCase() : null;
+  const kind = ATTACH_KINDS.includes(raw.kind) ? raw.kind : null;
+  const name = typeof raw.name === 'string' ? raw.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 140) : '';
+  const mime = typeof raw.mime === 'string' ? raw.mime.trim().toLowerCase().slice(0, 100) : '';
+  const size = Number(raw.size);
+  if (!id || !kind || !name || !mime) return { ok: false, message: 'Вложение: укажите файл заново.' };
+  if (!Number.isInteger(size) || size < 1 || size > MAX_ATTACH_SIZE) return { ok: false, message: 'Вложение: недопустимый размер файла.' };
+  if (kind === 'sticker' && !mime.startsWith('image/')) return { ok: false, message: 'Стикер должен быть картинкой.' };
+  return { ok: true, attachment: { id, kind, name, size, mime } };
+}
 
 function toId(v) {
   const n = Number(v);
@@ -185,6 +203,7 @@ function createApp({ db, repo, hub }) {
       if (!COLORS.includes(color)) return fail(res, 400, 'validation', 'Неизвестный цвет.', 'color');
       patch.color = color;
     }
+    if (body.hiddenFromPeople !== undefined) patch.hiddenFromPeople = !!body.hiddenFromPeople;
     if (!Object.keys(patch).length) return fail(res, 400, 'validation', 'Нечего сохранять.');
     const row = await repo.updateProfile(req.user.id, patch);
     const user = publicUser(row);
@@ -228,6 +247,17 @@ function createApp({ db, repo, hub }) {
     const users = await repo.listUsers(req.user.id, search);
     const total = await repo.countUsers();
     res.json({ users, total });
+  }));
+
+  // Поиск пользователя по точному логину для ссылки-приглашения: работает и для тех,
+  // кто скрылся из вкладки «Люди» (в списке /users их нет, но написать по ссылке можно).
+  api.get('/users/resolve', auth.requireAuth, ah(async (req, res) => {
+    const username = normUsername(typeof req.query.username === 'string' ? req.query.username : '');
+    if (!USERNAME_RE.test(username)) return fail(res, 400, 'validation', 'Неверный логин.');
+    const row = await repo.findByUsername(username);
+    if (!row || row.banned_at) return fail(res, 404, 'user_not_found', 'Пользователь не найден.');
+    const user = Object.assign(publicUser(row), { online: hub.isOnline ? hub.isOnline(row.id) : false });
+    res.json({ user });
   }));
 
   /* ---------- Чаты ---------- */
@@ -302,11 +332,14 @@ function createApp({ db, repo, hub }) {
   api.post('/chats/:id/messages', auth.requireAuth, ah(async (req, res) => {
     const chatId = toId(req.params.id);
     if (!chatId || !(await repo.isMember(db, chatId, req.user.id))) return fail(res, 404, 'not_found', 'Чат не найден.');
-    const raw = (req.body || {}).text;
+    const body = req.body || {};
+    const raw = body.text;
     const text = typeof raw === 'string' ? raw.replace(/\r\n/g, '\n').trim() : '';
-    if (!text) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
+    const att = validateAttachment(body.attachment);
+    if (!att.ok) return fail(res, 400, 'validation', att.message, 'attachment');
+    if (!text && !att.attachment) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
     if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинное сообщение — до ' + MAX_MESSAGE + ' символов.', 'text');
-    const message = await repo.insertMessage(chatId, req.user.id, text);
+    const message = await repo.insertMessage(chatId, req.user.id, text, att.attachment);
     const ids = await repo.memberIds(chatId);
     for (const uid of ids) {
       const chat = await repo.chatPayloadFor(chatId, uid);
@@ -467,11 +500,14 @@ function createApp({ db, repo, hub }) {
     const row = id ? await repo.getChannelRow(id) : null;
     if (!row) return fail(res, 404, 'not_found', 'Канал не найден.');
     if (row.owner_id !== req.user.id) return fail(res, 403, 'forbidden', 'Публиковать в канале может только владелец.');
-    const raw = (req.body || {}).text;
+    const body = req.body || {};
+    const raw = body.text;
     const text = typeof raw === 'string' ? raw.replace(/\r\n/g, '\n').trim() : '';
-    if (!text) return fail(res, 400, 'validation', 'Пост не может быть пустым.', 'text');
+    const att = validateAttachment(body.attachment);
+    if (!att.ok) return fail(res, 400, 'validation', att.message, 'attachment');
+    if (!text && !att.attachment) return fail(res, 400, 'validation', 'Пост не может быть пустым.', 'text');
     if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинный пост — до ' + MAX_MESSAGE + ' символов.', 'text');
-    const message = await repo.insertChannelMessage(id, req.user.id, text);
+    const message = await repo.insertChannelMessage(id, req.user.id, text, att.attachment);
     const subs = await repo.channelSubscriberIds(id);
     for (const uid of new Set(subs)) {
       const channel = await repo.getChannelPayload(id, uid);
@@ -912,11 +948,14 @@ function createApp({ db, repo, hub }) {
     const ch = await repo.getServerChannelRow(toId(req.params.cid));
     if (!ch) return fail(res, 404, 'not_found', 'Канал не найден.');
     if (!(await repo.serverRole(ch.server_id, req.user.id))) return fail(res, 403, 'forbidden', 'Писать в канале могут только участники сервера.');
-    const raw = (req.body || {}).text;
+    const body = req.body || {};
+    const raw = body.text;
     const text = typeof raw === 'string' ? raw.replace(/\r\n/g, '\n').trim() : '';
-    if (!text) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
+    const att = validateAttachment(body.attachment);
+    if (!att.ok) return fail(res, 400, 'validation', att.message, 'attachment');
+    if (!text && !att.attachment) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
     if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинное сообщение — до ' + MAX_MESSAGE + ' символов.', 'text');
-    const message = await repo.insertServerMessage(ch.id, req.user.id, text);
+    const message = await repo.insertServerMessage(ch.id, req.user.id, text, att.attachment);
     const ids = await repo.serverMemberIds(ch.server_id);
     for (const uid of ids) {
       const server = await repo.getServerPayload(ch.server_id, uid);

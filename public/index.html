@@ -7,13 +7,15 @@
 <meta name="description" content="Modern messenger — мессенджер в стиле Windows 8.0 с регистрацией и реальными пользователями: личные и групповые чаты, каналы, сообщества и аватарки в реальном времени.">
 <title>Modern messenger — мессенджер в стиле Windows 8.0</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/styles.css?v=8">
+<link rel="stylesheet" href="/styles.css?v=9">
 </head>
 <body data-theme="dark">
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
   <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 4 7 12l8 8"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M3 12h17M13 5l7 7-7 7"/></symbol>
   <symbol id="i-emoji" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.3 2 2 3.5 2s2.6-.7 3.5-2"/><path d="M9 9.5v1.5M15 9.5v1.5" stroke-width="2.4"/></symbol>
+  <symbol id="i-attach" viewBox="0 0 24 24"><path d="M20.5 11.5 11 21a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.1 9.1a1.9 1.9 0 0 1-2.7-2.7l8.4-8.4"/></symbol>
+  <symbol id="i-sticker" viewBox="0 0 24 24"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v8.2L14.7 20H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M14.5 20v-4.3a1.2 1.2 0 0 1 1.2-1.2H20"/><path d="M8.5 9.5h.01M15.5 9.5h.01" stroke-width="2.6"/><path d="M8.5 12.8c1 1.1 2.2 1.7 3.5 1.7s2.5-.6 3.5-1.7"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5.5 5.5"/></symbol>
   <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5.5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="18.5" r="2.5"/><path d="m8.2 10.8 7.6-4M8.2 13.2l7.6 4"/></symbol>
@@ -86,8 +88,10 @@
         <p>Откройте разговор в списке или найдите собеседника в разделе «Люди», чтобы начать новую переписку.</p>
         <button class="btn" data-action="to-people">Открыть «Люди»</button>
       </div>
-      <form class="composer" id="composer" autocomplete="off">
-        <button type="button" class="icon-btn" id="emojiBtn" data-action="toggle-emoji" aria-label="Эмодзи" aria-expanded="false" aria-controls="emojiPanel"><svg class="ic" aria-hidden="true"><use href="#i-emoji"/></svg></button>
+<form class="composer" id="composer" autocomplete="off">
+  <button type="button" class="icon-btn" id="attachBtn" data-action="attach-file" data-ctx="chat" aria-label="Прикрепить файл или фото" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
+  <button type="button" class="icon-btn" id="stickerBtn" data-action="attach-sticker" data-ctx="chat" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
+  <button type="button" class="icon-btn" id="emojiBtn" data-action="toggle-emoji" aria-label="Эмодзи" aria-expanded="false" aria-controls="emojiPanel"><svg class="ic" aria-hidden="true"><use href="#i-emoji"/></svg></button>
         <div class="emoji-panel" id="emojiPanel" role="group" aria-label="Выбор эмодзи" hidden></div>
         <textarea id="msgInput" rows="1" placeholder="Введите сообщение" aria-label="Текст сообщения" maxlength="4000"></textarea>
         <button type="submit" class="send-btn" id="sendBtn" aria-label="Отправить сообщение" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
@@ -144,8 +148,10 @@
     <header class="chat-head" id="channelHead"></header>
     <div class="channel-info" id="channelInfo"></div>
     <div class="msgs" id="channelMsgs" tabindex="0" aria-label="Публикации канала"></div>
-    <form class="composer" id="channelComposer" autocomplete="off" hidden>
-      <textarea id="channelInput" rows="1" placeholder="Новый пост в канале" aria-label="Текст поста" maxlength="4000"></textarea>
+<form class="composer" id="channelComposer" autocomplete="off" hidden>
+  <button type="button" class="icon-btn" id="channelAttachBtn" data-action="attach-file" data-ctx="channel" aria-label="Прикрепить файл или фото к посту" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
+  <button type="button" class="icon-btn" id="channelStickerBtn" data-action="attach-sticker" data-ctx="channel" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
+  <textarea id="channelInput" rows="1" placeholder="Новый пост в канале" aria-label="Текст поста" maxlength="4000"></textarea>
       <button type="submit" class="send-btn" id="channelSendBtn" aria-label="Опубликовать пост" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
     </form>
     <div class="appbar" id="channelAppbar" role="toolbar" aria-label="Команды канала"></div>
@@ -212,8 +218,10 @@
       <section class="sv-main" id="serverMain" aria-label="Канал">
         <header class="chat-head" id="serverChannelHead"></header>
         <div class="msgs" id="serverMsgs" tabindex="0" aria-label="Сообщения канала"></div>
-        <form class="composer" id="serverComposer" autocomplete="off" hidden>
-          <textarea id="serverInput" rows="1" placeholder="Сообщение в канал" aria-label="Текст сообщения" maxlength="4000"></textarea>
+<form class="composer" id="serverComposer" autocomplete="off" hidden>
+  <button type="button" class="icon-btn" id="serverAttachBtn" data-action="attach-file" data-ctx="server" aria-label="Прикрепить файл или фото" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
+  <button type="button" class="icon-btn" id="serverStickerBtn" data-action="attach-sticker" data-ctx="server" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
+  <textarea id="serverInput" rows="1" placeholder="Сообщение в канал" aria-label="Текст сообщения" maxlength="4000"></textarea>
           <button type="submit" class="send-btn" id="serverSendBtn" aria-label="Отправить сообщение" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
         </form>
       </section>
@@ -337,6 +345,6 @@
   <button type="button" class="toast-close" data-action="toast-close" aria-label="Закрыть уведомление"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
 </div>
 <noscript><p style="padding:24px;color:#fff;background:#111">Для работы Modern messenger нужен JavaScript.</p></noscript>
-<script src="/app.js?v=8"></script>
+<script src="/app.js?v=9"></script>
 </body>
 </html>

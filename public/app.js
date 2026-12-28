@@ -296,7 +296,7 @@
     const me = data.user && m.senderId === data.user.id;
     let who = '';
     if (!me && chat.kind === 'group') who = (m.senderName || 'Участник').split(' ')[0] + ': ';
-    return (me ? 'Вы: ' : who) + String(m.text || '').replace(/\s+/g, ' ').trim();
+    return (me ? 'Вы: ' : who) + msgPreview(m);
   }
   function chatSubtitle(chat) {
     if (chat.typingUser) return chat.typingUser.name + ' печатает…';
@@ -364,7 +364,7 @@
   function channelTitle(ch) { return ch ? (ch.title || 'Канал') : ''; }
   function channelPreview(ch) {
     const m = ch.lastMessage; if (!m) return 'Пока нет публикаций';
-    return String(m.text || '').replace(/\s+/g, ' ').trim() || 'Пока нет публикаций';
+    return msgPreview(m) || 'Пока нет публикаций';
   }
   function channelEntity(ch) { return { title: channelTitle(ch), avatarUrl: ch && ch.avatarUrl, color: ch && ch.color }; }
   function storeChannel(ch) { if (ch && ch.id) data.channels.set(ch.id, Object.assign({}, data.channels.get(ch.id) || {}, ch)); return ch; }
@@ -539,7 +539,12 @@
     const pathMatch = NATIVE ? null : location.pathname.match(/^\/@([a-zA-Z0-9_]{3,20})\/?$/);
     const inv = (hashMatch && hashMatch[1]) || (pathMatch && pathMatch[1]) || null;
     if (inv && inv.toLowerCase() !== user.username) {
-      const target = Array.from(data.users.values()).find((u) => u.username === inv.toLowerCase());
+      const low = inv.toLowerCase();
+      let target = Array.from(data.users.values()).find((u) => u.username === low);
+      if (!target) {
+        // Пользователь мог скрыться из «Люди» — ищем по точному логину, чтобы ссылка-приглашение работала.
+        try { const r = await api('GET', '/api/users/resolve?username=' + encodeURIComponent(low)); if (r && r.user) { target = r.user; upsertUser(target); } } catch (e) { /* не нашли */ }
+      }
       if (target) {
         clearRoute();
         openChatWithUser(target.id).catch((e) => showToast({ title: 'Не удалось открыть чат', text: e.message }));
@@ -658,18 +663,23 @@
       case 'hello': {
         data.online = new Set(msg.online || []);
         if (data.user) data.online.add(data.user.id);
+        retryAllWants();
         if (ui.screen === 'start') renderStart(); else if (ui.screen === 'people') renderPeople(); else if (ui.screen === 'hub') { renderSidebar(); if (ui.loadedChat) renderChat({ keepScroll: true }); }
         else if (ui.screen === 'servers') renderServers(); else if (ui.screen === 'serverView') renderServerView({ keepScroll: true });
         break;
       }
       case 'presence': {
         upsertUser({ id: msg.userId, lastSeenAt: msg.lastSeenAt || new Date().toISOString(), online: !!msg.online });
-        if (msg.online) { data.online.add(msg.userId); stopTypingBy(msg.userId); } else data.online.delete(msg.userId);
+        if (msg.online) { data.online.add(msg.userId); stopTypingBy(msg.userId); retryWantsFor(msg.userId); } else data.online.delete(msg.userId);
         if (ui.screen === 'start') renderStart();
         else if (ui.screen === 'people') renderPeople();
         else if (ui.screen === 'hub') { renderSidebar(); if (ui.loadedChat) renderChat({ keepScroll: true }); }
         else if (ui.screen === 'serverView' && ui.serverMembersOpen) renderServerMembers();
         if (ui.pane === 'search') updateSearchResults();
+        break;
+      }
+      case 'p2p': {
+        handleP2P(msg.from, msg.data).catch(() => {});
         break;
       }
       case 'chat:new': {
@@ -725,7 +735,7 @@
             if (ui.screen === 'hub') renderSidebar();
             else if (ui.screen === 'start') renderStart();
             if (inbound) {
-              if (prefs.notifications && document.hidden) showToast({ chatId: msg.chatId, title: chatTitle(merged), text: msg.message.text });
+              if (prefs.notifications && document.hidden) showToast({ chatId: msg.chatId, title: chatTitle(merged), text: msgPreview(msg.message) });
               playDing();
             }
           }
@@ -772,13 +782,14 @@
         });
         (data.serverMessages || new Map()).forEach((list) => { (list || []).forEach((m) => { if (m.senderId === msg.user.id && m.sender) { m.sender.displayName = msg.user.displayName; m.sender.color = msg.user.color; m.sender.avatarUrl = msg.user.avatarUrl || null; m.sender.tag = ut; } }); });
         (data.channelMessages || new Map()).forEach((list) => { (list || []).forEach((m) => { if (m.senderId === msg.user.id && m.sender) { m.sender.displayName = msg.user.displayName; m.sender.color = msg.user.color; m.sender.avatarUrl = msg.user.avatarUrl || null; m.sender.tag = ut; } }); });
-        if (ui.peopleList) ui.peopleList.forEach((u) => { if (u.id === msg.user.id) { u.displayName = msg.user.displayName; u.color = msg.user.color; u.avatarUrl = msg.user.avatarUrl || null; u.tag = ut; } });
+        if (ui.peopleList) ui.peopleList.forEach((u) => { if (u.id === msg.user.id) { u.displayName = msg.user.displayName; u.color = msg.user.color; u.avatarUrl = msg.user.avatarUrl || null; u.tag = ut; if (msg.user.hiddenFromPeople !== undefined) u.hiddenFromPeople = !!msg.user.hiddenFromPeople; } });
         if (ui.adminUsers) ui.adminUsers.forEach((u) => { if (u.id === msg.user.id) { u.displayName = msg.user.displayName; u.color = msg.user.color; u.avatarUrl = msg.user.avatarUrl || null; u.tag = ut; } });
         if (data.user && msg.user.id === data.user.id) {
           Object.assign(data.user, {
             displayName: msg.user.displayName, color: msg.user.color, avatarUrl: msg.user.avatarUrl || null,
             tag: ut, tagServerId: msg.user.tagServerId !== undefined ? msg.user.tagServerId : data.user.tagServerId,
             tagEnabled: msg.user.tagEnabled !== undefined ? !!msg.user.tagEnabled : data.user.tagEnabled,
+            hiddenFromPeople: msg.user.hiddenFromPeople !== undefined ? !!msg.user.hiddenFromPeople : data.user.hiddenFromPeople,
             isAdmin: msg.user.isAdmin !== undefined ? !!msg.user.isAdmin : data.user.isAdmin
           });
           renderChip();
@@ -847,7 +858,7 @@
           refreshCatalogViews();
           if (inbound) {
             const ch = sv && (sv.channels || []).find((c) => c.id === msg.channelId);
-            if (prefs.notifications && document.hidden) showToast({ title: 'Сервер «' + serverTitle(sv) + '»' + (ch ? ' · #' + ch.title : ''), text: msg.message.text });
+            if (prefs.notifications && document.hidden) showToast({ title: 'Сервер «' + serverTitle(sv) + '»' + (ch ? ' · #' + ch.title : ''), text: msgPreview(msg.message) });
             playDing();
           }
         }
@@ -944,7 +955,7 @@
         else {
           refreshCatalogViews();
           if (inbound) {
-            if (prefs.notifications && document.hidden) showToast({ channelId: msg.channelId, title: 'Канал «' + channelTitle(ch) + '»', text: msg.message.text });
+            if (prefs.notifications && document.hidden) showToast({ channelId: msg.channelId, title: 'Канал «' + channelTitle(ch) + '»', text: msgPreview(msg.message) });
             playDing();
           }
         }
@@ -1088,7 +1099,7 @@
     const grid = $('#peopleGrid'), empty = $('#peopleEmpty');
     if (!grid || !empty) return;
     const keep = focusSelectorFor(document.activeElement, grid);
-    const list = ui.peopleList || [];
+    const list = (ui.peopleList || []).filter((u) => !u.hiddenFromPeople);
     grid.innerHTML = list.map((u) => {
       const color = u.color || '#647687';
       const online = uiOnline(u.id, u.online);
@@ -1172,8 +1183,8 @@
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
     const author = (!mine && chat.kind === 'group') ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + tagBadge(m.sender) : '') + '</span>' : '';
     const ticks = (mine && chat.kind === 'direct') ? '<span class="ticks' + (seenByPeer(chat, m.id) ? ' read' : '') + '" title="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '" aria-label="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '">' + (seenByPeer(chat, m.id) ? '✓✓' : '✓') + '</span>' : '';
-    html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
-      '<div class="bubble">' + author + '<span class="bubble-text">' + esc(m.text) + '</span></div>' +
+    html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + (m.attachment && m.attachment.kind === 'sticker' ? ' msg-sticker' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
+      '<div class="bubble">' + author + (m.attachment ? attachmentHTML(m) : '') + (m.text ? '<span class="bubble-text">' + esc(m.text) + '</span>' : '') + '</div>' +
       '<span class="msg-meta">' + fmtTime(t) + ticks + '</span></div>';
     prevKey.value = key; prevTs.value = t;
     return html;
@@ -1224,7 +1235,7 @@
     pending.forEach((p) => {
       const t = tsOf(p.createdAt);
       if (dayKey(t) !== prevDay.value) { html += '<div class="day"><span>' + fmtDay(t) + '</span></div>'; prevDay.value = dayKey(t); prevKey.value = null; }
-      html += '<div class="msg me first pending"><div class="bubble"><span class="bubble-text">' + esc(p.text) + '</span></div><span class="msg-meta">Отправляется…</span></div>';
+      html += '<div class="msg me first pending"><div class="bubble">' + (p.attachment ? attachmentHTML({ attachment: p.attachment, senderId: data.user ? data.user.id : 0 }) : '') + (p.text ? '<span class="bubble-text">' + esc(p.text) + '</span>' : '') + '</div><span class="msg-meta">Отправляется…</span></div>';
       prevKey.value = 'me';
     });
     if (chat.typingUser) {
@@ -1235,6 +1246,7 @@
     }
     html += '</div>';
     msgs.innerHTML = html;
+    hydrateAttachments(msgs);
     renderAppbar(chat);
     if (ui.highlight) { const h = ui.highlight; ui.highlight = null; if (!opts.preserveScroll) highlightMessage(h); }
     if (opts.preserveScroll) msgs.scrollTop = Math.max(0, prevTop + (msgs.scrollHeight - prevH));
@@ -1286,31 +1298,33 @@
     try { inp.setSelectionRange(pos, pos); } catch (e) { /* не поддерживается */ }
     autoGrow();
   }
-  async function sendMessage() {
-    const chat = activeChat(); if (!chat) return;
+  async function sendMessage(attachment) {
+    const chat = activeChat(); if (!chat) return false;
     const inp = $('#msgInput');
     const text = inp.value.replace(/\s+$/, '').trim();
-    if (!text) { updateComposer(); return; }
-    if (text.length > 4000) { showToast({ title: 'Слишком длинное сообщение', text: 'До 4000 символов.' }); return; }
+    if (!text && !attachment) { updateComposer(); return false; }
+    if (text.length > 4000) { showToast({ title: 'Слишком длинное сообщение', text: 'До 4000 символов.' }); return false; }
     const tempId = 'p' + (++tempSeq) + '-' + Date.now();
-    const pendingItem = { chatId: chat.id, tempId, text, createdAt: new Date().toISOString() };
+    const pendingItem = { chatId: chat.id, tempId, text, attachment: attachment || null, createdAt: new Date().toISOString() };
     data.pending.push(pendingItem);
     inp.value = ''; data.drafts.delete(chat.id); hideEmojiPanel(); autoGrow();
     inputTypingState(false, true);
     renderChat(); renderSidebar();
     try {
-      const res = await api('POST', '/api/chats/' + chat.id + '/messages', { text });
+      const payload = { text }; if (attachment) payload.attachment = attachment;
+      const res = await api('POST', '/api/chats/' + chat.id + '/messages', payload);
       data.pending = data.pending.filter((p) => p.tempId !== tempId);
       rememberChatUsers(res.chat); data.chats.set(res.chat.id, res.chat);
       if (data.messages.has(chat.id)) mergeMessages(chat.id, [res.message]);
       if (ui.screen === 'hub' && ui.loadedChat === chat.id) { renderChat(); } else renderSidebar();
       if (activeChat() && activeChat().id === chat.id) maybeMarkRead();
+      return true;
     } catch (err) {
       data.pending = data.pending.filter((p) => p.tempId !== tempId);
-      const cur = data.chats.get(chat.id);
       if (ui.loadedChat === chat.id && !$('#msgInput').value.trim()) { $('#msgInput').value = text; autoGrow(); }
       if (ui.screen === 'hub') renderChat({ keepScroll: true });
       showToast({ title: 'Сообщение не отправлено', text: err.message });
+      return false;
     }
   }
   let inputTypingTimer = null;
@@ -1550,6 +1564,9 @@
           tOpts.tags.map((t) => '<button type="button" class="tag-option" data-action="tag-select" data-id="' + t.serverId + '" role="radio" aria-checked="' + (tOpts.selectedServerId === t.serverId ? 'true' : 'false') + '"><span class="utag" aria-hidden="true">' + esc(t.tag) + '</span><span class="tag-option-title">' + esc(t.title) + '</span></button>').join('') +
           '</div><p class="set-note">Тег показывается рядом с вашим именем в чатах, списке людей и на серверах. Выключите переключатель, чтобы скрыть тег, не удаляя выбор.</p></section>';
       })() +
+      '<section class="set-group" id="privacyGroup"><h3>Приватность</h3>' +
+        '<div class="toggle-row"><div class="tl"><b>Скрыть меня из «Люди»</b><span>Другие пользователи не увидят вас в списке людей. Написать вам можно по ссылке-приглашению.</span></div>' + switchBtn('swHidden', 'toggle-hidden-people', !!u.hiddenFromPeople, 'Скрыть меня из раздела Люди') + '</div>' +
+      '</section>' +
       '<section class="set-group"><h3>Цвет акцента</h3><div class="swatches">' + swatches + '</div>' +
         '<p class="set-note">Акцент меняет цвет плитки «Сообщения», кнопок, своих сообщений и активных элементов. Хранится в этом браузере.</p></section>' +
       '<section class="set-group"><h3>Тема</h3><div class="theme-row">' + themeCard('dark', 'Тёмная') + themeCard('light', 'Светлая') + '</div></section>' +
@@ -1780,8 +1797,8 @@
     const mine = data.user && m.senderId === data.user.id;
     const key = mine ? 'me' : String(m.senderId);
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
-    html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
-      '<div class="bubble"><span class="bubble-text">' + esc(m.text) + '</span></div>' +
+    html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + (m.attachment && m.attachment.kind === 'sticker' ? ' msg-sticker' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
+      '<div class="bubble">' + (m.attachment ? attachmentHTML(m) : '') + (m.text ? '<span class="bubble-text">' + esc(m.text) + '</span>' : '') + '</div>' +
       '<span class="msg-meta">' + fmtTime(t) + '</span></div>';
     prevKey.value = key; prevTs.value = t;
     return html;
@@ -1824,6 +1841,7 @@
     if (!list.length) html += '<div class="msgs-empty"><h3>Пока нет публикаций</h3><p>' + (ch.isOwner ? 'Напишите первый пост — подписчики увидят его сразу.' : 'Загляните позже или подпишитесь, чтобы не пропустить новые посты.') + '</p></div>';
     html += '</div>';
     msgs.innerHTML = html;
+    hydrateAttachments(msgs);
     renderChannelAppbar(ch);
     comp.hidden = !ch.isOwner;
     updateChannelComposer();
@@ -1869,16 +1887,17 @@
     inp.style.height = 'auto'; inp.style.height = Math.min(inp.scrollHeight, 160) + 'px';
     updateChannelComposer();
   }
-  async function sendChannelPost() {
-    if (ui.channelBusy) return;
-    const inp = $('#channelInput'), btn = $('#channelSendBtn'); if (!inp) return;
-    const ch = data.channels.get(ui.channelId); if (!ch || !ch.isOwner) return;
+  async function sendChannelPost(attachment) {
+    if (ui.channelBusy) return false;
+    const inp = $('#channelInput'), btn = $('#channelSendBtn'); if (!inp) return false;
+    const ch = data.channels.get(ui.channelId); if (!ch || !ch.isOwner) return false;
     const text = inp.value.replace(/\s+$/, '').trim();
-    if (!text) { updateChannelComposer(); return; }
-    if (text.length > 4000) { showToast({ title: 'Слишком длинный пост', text: 'До 4000 символов.' }); return; }
+    if (!text && !attachment) { updateChannelComposer(); return false; }
+    if (text.length > 4000) { showToast({ title: 'Слишком длинный пост', text: 'До 4000 символов.' }); return false; }
     ui.channelBusy = true; if (btn) btn.disabled = true;
     try {
-      const res = await api('POST', '/api/channels/' + ch.id + '/messages', { text });
+      const payload = { text }; if (attachment) payload.attachment = attachment;
+      const res = await api('POST', '/api/channels/' + ch.id + '/messages', payload);
       if (res.channel) storeChannel(res.channel);
       const list = data.channelMessages.get(ch.id);
       if (Array.isArray(list)) { if (!list.some((m) => m.id === res.message.id)) list.push(res.message); }
@@ -1886,10 +1905,12 @@
       if (inp.value.trim() === text) { inp.value = ''; inp.style.height = 'auto'; }
       ui.channelBusy = false;
       if (ui.screen === 'channelView' && ui.channelId === ch.id) renderChannel();
+      return true;
     } catch (err) {
       ui.channelBusy = false;
       showToast({ title: 'Пост не опубликован', text: err.message });
       updateChannelComposer();
+      return false;
     }
   }
   async function loadOlderChannelMessages() {
@@ -2643,8 +2664,8 @@
     const key = mine ? 'me' : String(m.senderId);
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
     const author = !mine ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + tagBadge(m.sender) : '') + '</span>' : '';
-    html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
-      '<div class="bubble">' + author + '<span class="bubble-text">' + esc(m.text) + '</span></div>' +
+    html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + (m.attachment && m.attachment.kind === 'sticker' ? ' msg-sticker' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
+      '<div class="bubble">' + author + (m.attachment ? attachmentHTML(m) : '') + (m.text ? '<span class="bubble-text">' + esc(m.text) + '</span>' : '') + '</div>' +
       '<span class="msg-meta">' + fmtTime(t) + '</span></div>';
     prevKey.value = key; prevTs.value = t;
     return html;
@@ -2697,6 +2718,7 @@
     if (!list.length) html += '<div class="msgs-empty"><h3>#' + esc(ch.title) + '</h3><p>В этом канале пока тихо. Напишите первое сообщение — участники сервера увидят его сразу.</p></div>';
     html += '</div>';
     msgs.innerHTML = html;
+    hydrateAttachments(msgs);
     comp.hidden = false;
     updateServerComposer();
     if (opts.preserveScroll) msgs.scrollTop = Math.max(0, prevTop + (msgs.scrollHeight - prevH));
@@ -2715,27 +2737,30 @@
     inp.style.height = 'auto'; inp.style.height = Math.min(inp.scrollHeight, 132) + 'px';
     updateServerComposer();
   }
-  async function sendServerMessage() {
-    if (ui.serverBusy) return;
+  async function sendServerMessage(attachment) {
+    if (ui.serverBusy) return false;
     const sv = data.servers.get(ui.serverId);
     const ch = sv && (sv.channels || []).find((c) => c.id === ui.serverChannelId);
-    if (!sv || !ch || !sv.isMember) return;
-    const inp = $('#serverInput'); if (!inp) return;
+    if (!sv || !ch || !sv.isMember) return false;
+    const inp = $('#serverInput'); if (!inp) return false;
     const text = inp.value.replace(/\s+$/, '').trim();
-    if (!text) { updateServerComposer(); return; }
-    if (text.length > 4000) { showToast({ title: 'Слишком длинное сообщение', text: 'До 4000 символов.' }); return; }
+    if (!text && !attachment) { updateServerComposer(); return false; }
+    if (text.length > 4000) { showToast({ title: 'Слишком длинное сообщение', text: 'До 4000 символов.' }); return false; }
     ui.serverBusy = true; updateServerComposer();
     try {
-      const res = await api('POST', '/api/servers/channels/' + ch.id + '/messages', { text });
+      const payload = { text }; if (attachment) payload.attachment = attachment;
+      const res = await api('POST', '/api/servers/channels/' + ch.id + '/messages', payload);
       const list = data.serverMessages.get(ch.id);
       if (Array.isArray(list)) { if (!list.some((m) => m.id === res.message.id)) list.push(res.message); }
       else data.serverMessages.set(ch.id, [res.message]);
       if (inp.value.trim() === text) { inp.value = ''; inp.style.height = 'auto'; }
       ui.serverBusy = false;
       if (ui.screen === 'serverView' && ui.serverChannelId === ch.id) renderServerView();
+      return true;
     } catch (err) {
       ui.serverBusy = false; updateServerComposer();
       showToast({ title: 'Сообщение не отправлено', text: err.message });
+      return false;
     }
   }
   function maybeMarkServerChannelRead() {
@@ -3351,6 +3376,396 @@
     }
   }
 
+  /* ================= Вложения: локальное хранилище и P2P-передача ================= */
+  // Файлы, фото, видео и стикеры НЕ загружаются на сервер. Они сохраняются локально у отправителя
+  // (в приложении на ПК — в папке данных Modern messenger, в браузере и на Android — в IndexedDB)
+  // и передаются получателю напрямую через WebRTC DataChannel. Сервер хранит только метаданные
+  // и пересылает сигнальные сообщения (SDP/запросы), поэтому память сервиса не расходуется.
+  const ATTACH_LIMIT = 2 * 1024 * 1024 * 1024; // 2 ГБ на файл
+  const P2P_CHUNK = 64 * 1024; // размер куска при передаче по DataChannel
+  const blobUrls = new Map(); // blobId -> object URL для показа на странице
+  const attachNodes = new Map(); // blobId -> Set<DOM-элементов .attach>
+  const p2pSessions = new Map(); // tid -> активная сессия передачи
+  const p2pWants = new Map(); // blobId -> { meta, senderId, timer } — какие файлы мы ждём
+  const P2P_MSG_MAX = 60 * 1024;
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' Б';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' КБ';
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0) + ' МБ';
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + ' ГБ';
+  }
+  function randomHex(bytes) {
+    const a = new Uint8Array(bytes);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(a);
+    else for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
+    return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  const newBlobId = () => randomHex(16);
+  const newTid = () => randomHex(8);
+  function attachmentKind(file, asSticker) {
+    const mime = String((file && file.type) || '').toLowerCase();
+    if (asSticker) return mime.startsWith('image/') ? 'sticker' : null;
+    if (mime.startsWith('image/')) return 'image';
+    if (mime.startsWith('video/')) return 'video';
+    return 'file';
+  }
+  function attachmentLabel(a) {
+    if (!a) return '';
+    if (a.kind === 'image') return 'Фото';
+    if (a.kind === 'video') return 'Видео';
+    if (a.kind === 'sticker') return 'Стикер';
+    return 'Файл: ' + (a.name || '');
+  }
+  function msgPreview(m) {
+    if (!m) return '';
+    const t = String(m.text || '').replace(/\s+/g, ' ').trim();
+    const a = m.attachment ? attachmentLabel(m.attachment) : '';
+    if (t && a) return t + ' · ' + a;
+    return t || a || '';
+  }
+
+  // Локальное хранилище файлов: на ПК (Electron) — файлы в папке данных приложения через мост,
+  // в браузере и Android WebView — IndexedDB (тоже локально на устройстве).
+  const blobStore = (function () {
+    const native = (window.MMDesktop && window.MMDesktop.media) ? window.MMDesktop.media : null;
+    const DB_NAME = 'mm_blobs_v1', STORE = 'blobs';
+    let dbp = null;
+    function openDb() {
+      if (dbp) return dbp;
+      dbp = new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error('хранилище недоступно')); return; }
+        const rq = indexedDB.open(DB_NAME, 1);
+        rq.onupgradeneeded = () => { const d = rq.result; if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE, { keyPath: 'id' }); };
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error || new Error('хранилище недоступно'));
+      });
+      dbp.catch(() => { dbp = null; });
+      return dbp;
+    }
+    function idb(mode, fn) {
+      return openDb().then((db) => new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, mode);
+        const rq = fn(tx.objectStore(STORE));
+        let out;
+        if (rq) rq.onsuccess = () => { out = rq.result; };
+        tx.oncomplete = () => resolve(out);
+        tx.onerror = () => reject(tx.error || new Error('ошибка локального хранилища'));
+        tx.onabort = () => reject(tx.error || new Error('ошибка локального хранилища'));
+      }));
+    }
+    async function put(id, blob, meta) {
+      if (native && native.put) { const buf = await blob.arrayBuffer(); await native.put(id, new Uint8Array(buf), meta || {}); return; }
+      await idb('readwrite', (st) => st.put({ id, blob, meta: meta || {} }));
+    }
+    async function get(id) {
+      if (native && native.get) {
+        const r = await native.get(id);
+        if (!r || !r.data) return null;
+        const bytes = r.data instanceof Uint8Array ? r.data : new Uint8Array(r.data);
+        const meta = r.meta || {};
+        return { id, blob: new Blob([bytes], { type: meta.mime || 'application/octet-stream' }), meta };
+      }
+      const rec = await idb('readonly', (st) => st.get(id));
+      return rec || null;
+    }
+    async function remove(id) {
+      if (native && native.remove) { await native.remove(id); return; }
+      await idb('readwrite', (st) => st.delete(id));
+    }
+    return { put, get, remove };
+  })();
+
+  function registerAttachNode(el, id) {
+    let set = attachNodes.get(id);
+    if (!set) { set = new Set(); attachNodes.set(id, set); }
+    set.add(el);
+  }
+  function attachmentHTML(m) {
+    const a = m && m.attachment;
+    if (!a || !a.id) return '';
+    const kind = ['image', 'video', 'file', 'sticker'].includes(a.kind) ? a.kind : 'file';
+    const size = Number(a.size) || 0;
+    const name = String(a.name || 'файл');
+    let ph;
+    if (kind === 'image') ph = '<span class="attach-ph">' + icon('image') + '<span>Фото · ' + fmtBytes(size) + '</span></span>';
+    else if (kind === 'video') ph = '<span class="attach-ph">' + icon('video') + '<span>Видео · ' + fmtBytes(size) + '</span></span>';
+    else if (kind === 'sticker') ph = '<span class="attach-ph">Загрузка стикера…</span>';
+    else ph = '<span class="attach-ph"><span class="attach-ic" aria-hidden="true">' + icon('attach') + '</span><span class="attach-info"><b>' + esc(name) + '</b><span>' + fmtBytes(size) + ' · загрузка…</span></span></span>';
+    return '<div class="attach attach-' + kind + ' is-loading" data-attach="' + esc(String(a.id)) + '" data-kind="' + kind + '" data-sender="' + esc(String(m.senderId || '')) + '" data-name="' + esc(name) + '" data-mime="' + esc(String(a.mime || '')) + '" data-size="' + size + '">' + ph + '</div>';
+  }
+  function paintAttachment(el, id, url) {
+    const src = url || blobUrls.get(id); if (!src) return;
+    const kind = el.dataset.kind || 'file';
+    const name = el.dataset.name || 'файл';
+    const size = Number(el.dataset.size) || 0;
+    const mime = el.dataset.mime || '';
+    el.classList.remove('is-loading', 'is-error');
+    el.dataset.bound = '1'; el.dataset.binding = '1';
+    if (kind === 'image') el.innerHTML = '<img class="attach-img" src="' + esc(src) + '" alt="' + esc(name) + '" loading="lazy">';
+    else if (kind === 'sticker') el.innerHTML = '<img class="attach-sticker-img" src="' + esc(src) + '" alt="Стикер" loading="lazy">';
+    else if (kind === 'video') el.innerHTML = '<video class="attach-video" src="' + esc(src) + '" controls preload="metadata" playsinline></video>';
+    else el.innerHTML = '<a class="attach-file-link" href="' + esc(src) + '" download="' + esc(name) + '" target="_blank" rel="noopener"><span class="attach-ic" aria-hidden="true">' + icon('attach') + '</span><span class="attach-info"><b>' + esc(name) + '</b><span>' + fmtBytes(size) + (mime ? ' · ' + esc(mime) : '') + '</span></span><span class="attach-dl">Скачать</span></a>';
+  }
+  function attachmentError(el, text) {
+    const id = el.dataset.attach || '';
+    const kind = el.dataset.kind || 'file';
+    const name = el.dataset.name || 'файл';
+    el.classList.remove('is-loading'); el.classList.add('is-error');
+    el.dataset.binding = '0'; el.dataset.bound = '0';
+    el.innerHTML = '<span class="attach-ph"><span class="attach-ic" aria-hidden="true">' + icon('info') + '</span><span class="attach-info"><b>' + esc(kind === 'file' ? name : attachmentLabel({ kind, name })) + '</b><span>' + esc(text) + '</span><button type="button" class="attach-retry" data-action="attach-retry" data-attach="' + esc(id) + '">Повторить</button></span></span>';
+  }
+  function paintBlobNodes(id) {
+    const set = attachNodes.get(id); if (!set) return;
+    Array.from(set).forEach((el) => { if (el.isConnected) paintAttachment(el, id); else set.delete(el); });
+  }
+  function failBlobNodes(id, text) {
+    const set = attachNodes.get(id); if (!set) return;
+    Array.from(set).forEach((el) => { if (el.isConnected) attachmentError(el, text); else set.delete(el); });
+  }
+  async function bindAttachment(el) {
+    if (!el || el.dataset.bound === '1' || el.dataset.binding === '1') return;
+    const id = el.dataset.attach; if (!id) return;
+    el.dataset.binding = '1';
+    registerAttachNode(el, id);
+    const senderId = Number(el.dataset.sender) || 0;
+    if (blobUrls.has(id)) { paintAttachment(el, id); return; }
+    try {
+      const rec = await blobStore.get(id);
+      if (rec && rec.blob) {
+        if (!blobUrls.has(id)) blobUrls.set(id, URL.createObjectURL(rec.blob));
+        paintAttachment(el, id);
+        return;
+      }
+    } catch (e) { /* хранилище недоступно — попробуем получить по сети */ }
+    if (data.user && senderId === data.user.id) { attachmentError(el, 'Файл не найден в локальном хранилище этого устройства'); return; }
+    if (!senderId) { attachmentError(el, 'Файл недоступен'); return; }
+    el.classList.add('is-loading');
+    const meta = { id, kind: el.dataset.kind || 'file', name: el.dataset.name || 'файл', mime: el.dataset.mime || '', size: Number(el.dataset.size) || 0 };
+    requestBlob(meta, senderId);
+  }
+  function hydrateAttachments(root) {
+    const scope = root || document;
+    if (!scope.querySelectorAll) return;
+    scope.querySelectorAll('.attach[data-attach]').forEach((el) => { bindAttachment(el).catch(() => {}); });
+  }
+
+  /* ---------- P2P: запросы и WebRTC DataChannel ---------- */
+  function scheduleWantRetry(w, ms) {
+    clearTimeout(w.timer);
+    w.timer = setTimeout(() => {
+      w.timer = null;
+      if (!p2pWants.has(w.meta.id)) return;
+      if (!ui.wsReady) { scheduleWantRetry(w, 3000); return; }
+      sendWS({ type: 'p2p', to: w.senderId, data: { kind: 'want', blobId: w.meta.id } });
+      scheduleWantRetry(w, 15000);
+    }, ms);
+  }
+  function requestBlob(meta, senderId) {
+    const id = meta.id;
+    if (blobUrls.has(id)) { paintBlobNodes(id); return; }
+    let w = p2pWants.get(id);
+    if (w) { w.senderId = senderId; w.meta = meta; if (!w.timer) scheduleWantRetry(w, 5000); return; }
+    w = { meta: Object.assign({}, meta), senderId, timer: null };
+    p2pWants.set(id, w);
+    sendWS({ type: 'p2p', to: senderId, data: { kind: 'want', blobId: id } });
+    scheduleWantRetry(w, 15000);
+  }
+  function finishWant(id) { const w = p2pWants.get(id); if (w) { clearTimeout(w.timer); p2pWants.delete(id); } }
+  function retryWantsFor(userId) {
+    p2pWants.forEach((w) => { if (w.senderId === userId && ui.wsReady) { clearTimeout(w.timer); sendWS({ type: 'p2p', to: userId, data: { kind: 'want', blobId: w.meta.id } }); scheduleWantRetry(w, 15000); } });
+  }
+  function retryAllWants() { p2pWants.forEach((w) => { if (ui.wsReady) { clearTimeout(w.timer); sendWS({ type: 'p2p', to: w.senderId, data: { kind: 'want', blobId: w.meta.id } }); scheduleWantRetry(w, 15000); } }); }
+  function waitIceGathering(pc, ms) {
+    return new Promise((resolve) => {
+      if (pc.iceGatheringState === 'complete') { resolve(); return; }
+      let done = false;
+      const fin = () => { if (done) return; done = true; clearTimeout(t); try { pc.removeEventListener('icegatheringstatechange', onState); } catch (e) { /* нет */ } resolve(); };
+      const onState = () => { if (pc.iceGatheringState === 'complete') fin(); };
+      const t = setTimeout(fin, ms || 2000);
+      try { pc.addEventListener('icegatheringstatechange', onState); } catch (e) { fin(); }
+    });
+  }
+  function closeP2P(ses) {
+    if (!ses) return;
+    clearTimeout(ses.timer);
+    if (p2pSessions.get(ses.tid) === ses) p2pSessions.delete(ses.tid);
+    try { if (ses.dc) ses.dc.close(); } catch (e) { /* уже закрыт */ }
+    try { ses.pc.close(); } catch (e) { /* уже закрыт */ }
+  }
+  async function serveBlob(requesterId, blobId, blob) {
+    let pc;
+    try { pc = new RTCPeerConnection(RTC_CONFIG); } catch (e) { return; }
+    const tid = newTid();
+    const ses = { tid, pc, role: 'sender', blobId, requesterId, dc: null, timer: null };
+    p2pSessions.set(tid, ses);
+    ses.timer = setTimeout(() => closeP2P(ses), 120000);
+    try {
+      const dc = pc.createDataChannel('mmfile', { ordered: true });
+      dc.binaryType = 'arraybuffer';
+      ses.dc = dc;
+      let started = false;
+      dc.onopen = async () => {
+        if (started) return; started = true;
+        try {
+          dc.send(JSON.stringify({ t: 'begin', size: blob.size, mime: blob.type || '' }));
+          const buf = await blob.arrayBuffer();
+          const total = buf.byteLength; let offset = 0;
+          const pump = () => {
+            try {
+              while (offset < total) {
+                if (dc.bufferedAmount > 4 * 1024 * 1024) {
+                  dc.bufferedAmountLowThreshold = 1024 * 1024;
+                  dc.onbufferedamountlow = () => { dc.onbufferedamountlow = null; pump(); };
+                  return;
+                }
+                const end = Math.min(total, offset + P2P_CHUNK);
+                dc.send(buf.slice(offset, end));
+                offset = end;
+              }
+              dc.send(JSON.stringify({ t: 'end' }));
+            } catch (e) { closeP2P(ses); }
+          };
+          pump();
+        } catch (e) { closeP2P(ses); }
+      };
+      dc.onclose = () => { clearTimeout(ses.timer); ses.timer = setTimeout(() => closeP2P(ses), 5000); };
+      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' || pc.connectionState === 'closed') closeP2P(ses); };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitIceGathering(pc, 2000);
+      sendWS({ type: 'p2p', to: requesterId, data: { kind: 'offer', tid, blobId, sdp: pc.localDescription.sdp } });
+    } catch (e) { closeP2P(ses); }
+  }
+  async function finishReceive(ses) {
+    const w = p2pWants.get(ses.blobId);
+    const meta = w ? Object.assign({}, w.meta) : { id: ses.blobId, kind: 'file', name: 'файл', mime: ses.begin && ses.begin.mime || 'application/octet-stream', size: 0 };
+    const blob = new Blob(ses.chunks, { type: meta.mime || (ses.begin && ses.begin.mime) || 'application/octet-stream' });
+    closeP2P(ses);
+    finishWant(ses.blobId);
+    try {
+      await blobStore.put(ses.blobId, blob, meta);
+    } catch (e) {
+      failBlobNodes(ses.blobId, 'Не удалось сохранить файл локально');
+      return;
+    }
+    const old = blobUrls.get(ses.blobId);
+    if (old) { try { URL.revokeObjectURL(old); } catch (e) { /* нет */ } }
+    blobUrls.set(ses.blobId, URL.createObjectURL(blob));
+    paintBlobNodes(ses.blobId);
+  }
+  async function acceptP2POffer(from, d) {
+    const blobId = String(d.blobId || ''), tid = String(d.tid || '');
+    if (!/^[a-f0-9]{16,64}$/i.test(blobId) || !tid || typeof d.sdp !== 'string' || d.sdp.length > P2P_MSG_MAX) return;
+    if (!p2pWants.has(blobId)) return;
+    p2pSessions.forEach((s) => { if (s.role === 'receiver' && s.blobId === blobId) closeP2P(s); });
+    let pc;
+    try { pc = new RTCPeerConnection(RTC_CONFIG); } catch (e) { return; }
+    const ses = { tid, pc, role: 'receiver', blobId, dc: null, timer: null, chunks: [], got: 0, begin: null };
+    p2pSessions.set(tid, ses);
+    ses.timer = setTimeout(() => closeP2P(ses), 120000);
+    try {
+      pc.ondatachannel = (ev) => {
+        const dc = ev.channel; ses.dc = dc; dc.binaryType = 'arraybuffer';
+        dc.onmessage = (me) => {
+          const data = me.data;
+          if (typeof data === 'string') {
+            let j = null; try { j = JSON.parse(data); } catch (e) { return; }
+            if (j && j.t === 'begin') { ses.begin = j; return; }
+            if (j && j.t === 'end') { finishReceive(ses).catch(() => closeP2P(ses)); return; }
+          } else {
+            const buf = data instanceof ArrayBuffer ? data : (data && data.buffer ? data.buffer : null);
+            if (buf) { ses.chunks.push(buf); ses.got += buf.byteLength; }
+          }
+        };
+        dc.onerror = () => closeP2P(ses);
+      };
+      pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' || pc.connectionState === 'closed') closeP2P(ses); };
+      await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitIceGathering(pc, 2000);
+      sendWS({ type: 'p2p', to: from, data: { kind: 'answer', tid, blobId, sdp: pc.localDescription.sdp } });
+    } catch (e) { closeP2P(ses); }
+  }
+  async function acceptP2PAnswer(from, d) {
+    const ses = p2pSessions.get(String(d.tid || ''));
+    if (!ses || ses.role !== 'sender' || typeof d.sdp !== 'string' || d.sdp.length > P2P_MSG_MAX) return;
+    try { await ses.pc.setRemoteDescription({ type: 'answer', sdp: d.sdp }); } catch (e) { closeP2P(ses); }
+  }
+  async function handleP2P(from, d) {
+    if (!d || typeof d !== 'object' || !d.kind) return;
+    const senderId = Number(from) || 0;
+    if (!senderId) return;
+    if (d.kind === 'want') {
+      const blobId = String(d.blobId || '');
+      if (!/^[a-f0-9]{16,64}$/i.test(blobId)) return;
+      let rec = null;
+      try { rec = await blobStore.get(blobId); } catch (e) { rec = null; }
+      if (!rec || !rec.blob) { sendWS({ type: 'p2p', to: senderId, data: { kind: 'unavailable', blobId } }); return; }
+      await serveBlob(senderId, blobId, rec.blob);
+      return;
+    }
+    if (d.kind === 'unavailable') {
+      const blobId = String(d.blobId || '');
+      const w = p2pWants.get(blobId);
+      if (w) { finishWant(blobId); failBlobNodes(blobId, 'Файл больше не хранится у отправителя'); }
+      return;
+    }
+    if (d.kind === 'offer') { await acceptP2POffer(senderId, d); return; }
+    if (d.kind === 'answer') { await acceptP2PAnswer(senderId, d); return; }
+    if (d.kind === 'cancel') { const ses = p2pSessions.get(String(d.tid || '')); if (ses) closeP2P(ses); }
+  }
+
+  /* ---------- Отправка файлов, фото, видео и стикеров ---------- */
+  let attachTarget = null;
+  function pickAttachment(ctx, asSticker) {
+    attachTarget = { ctx: ctx || 'chat', sticker: !!asSticker };
+    let inp = $('#attachFile');
+    if (!inp) {
+      inp = document.createElement('input');
+      inp.type = 'file'; inp.id = 'attachFile'; inp.hidden = true;
+      document.body.appendChild(inp);
+      inp.addEventListener('change', onAttachPicked);
+    }
+    inp.accept = asSticker ? 'image/*' : '';
+    inp.multiple = !asSticker;
+    inp.value = '';
+    inp.click();
+  }
+  async function onAttachPicked(e) {
+    const inp = e.target;
+    const files = Array.from(inp.files || []);
+    const tgt = attachTarget;
+    inp.value = '';
+    if (!files.length || !tgt) return;
+    for (const file of files) await sendFileAttachment(tgt, file);
+  }
+  async function sendFileAttachment(tgt, file) {
+    const kind = attachmentKind(file, tgt.sticker);
+    if (!kind) { showToast({ title: 'Стикер должен быть картинкой', text: 'Выберите PNG, JPG, WebP или GIF.' }); return; }
+    if (!file.size) { showToast({ title: 'Пустой файл', text: 'Выберите другой файл.' }); return; }
+    if (file.size > ATTACH_LIMIT) { showToast({ title: 'Файл слишком большой', text: 'Максимум 2 ГБ — файлы передаются напрямую с вашего устройства.' }); return; }
+    if (tgt.ctx === 'chat' && !activeChat()) { showToast({ title: 'Откройте чат', text: 'Выберите чат, в который отправить файл.' }); return; }
+    const id = newBlobId();
+    const name = (file.name || (kind === 'sticker' ? 'Стикер' : 'Файл')).slice(0, 140);
+    const mime = String(file.type || (kind === 'sticker' || kind === 'image' ? 'image/png' : kind === 'video' ? 'video/mp4' : 'application/octet-stream')).slice(0, 100);
+    const meta = { id, kind, name, size: file.size, mime };
+    try {
+      await blobStore.put(id, file, meta);
+      if (!blobUrls.has(id)) blobUrls.set(id, URL.createObjectURL(file));
+    } catch (err) {
+      showToast({ title: 'Не удалось сохранить файл локально', text: 'Проверьте свободное место на устройстве.' });
+      return;
+    }
+    let ok = false;
+    if (tgt.ctx === 'channel') ok = await sendChannelPost(meta);
+    else if (tgt.ctx === 'server') ok = await sendServerMessage(meta);
+    else ok = await sendMessage(meta);
+    if (!ok) await blobStore.remove(id).catch(() => {});
+  }
+
   /* ================= События ================= */
   document.addEventListener('submit', (e) => {
     if (e.target.id === 'loginForm') submitLogin(e);
@@ -3369,6 +3784,13 @@
       case 'auth-retry': showAuthBoot(true); bootstrap(); break;
       case 'go-start': showScreen('start'); break;
       case 'open-messages': showScreen('hub'); if (data.chats.size && window.matchMedia('(max-width: 819px)').matches) $('#hub').classList.add('chat-open'); break;
+      case 'attach-file': pickAttachment(t.dataset.ctx || 'chat', false); break;
+      case 'attach-sticker': pickAttachment(t.dataset.ctx || 'chat', true); break;
+      case 'attach-retry': {
+        const box = t.closest('.attach');
+        if (box) { box.classList.remove('is-error'); box.dataset.binding = '0'; box.dataset.bound = '0'; bindAttachment(box).catch(() => {}); }
+        break;
+      }
       case 'open-chat': openChat(Number(t.dataset.id)); break;
       case 'open-user': openUserChat(Number(t.dataset.id)); break;
       case 'to-people': showScreen('people'); break;
@@ -3411,6 +3833,16 @@
           if (ui.pane === 'settings') renderPane();
           showToast({ title: (!tOpts.enabled ? 'Тег включён' : 'Тег выключен'), text: (!tOpts.enabled ? 'Тег будет показываться рядом с вашим именем.' : 'Тег скрыт и больше не показывается рядом с именем.') });
         }).catch((err) => showToast({ title: 'Не удалось изменить настройку тега', text: err.message }));
+        break;
+      }
+      case 'toggle-hidden-people': {
+        const next = !(data.user && data.user.hiddenFromPeople);
+        api('PATCH', '/api/me', { hiddenFromPeople: next }).then((res) => {
+          if (res.user) { data.user = Object.assign({}, data.user, res.user); upsertUser(data.user); renderChip(); }
+          if (ui.pane === 'settings') renderPane();
+          if (ui.screen === 'people') renderPeople();
+          showToast({ title: next ? 'Вы скрыты из «Люди»' : 'Вы снова видны в «Люди»', text: next ? 'Другие пользователи не увидят вас в списке. Написать вам можно по ссылке-приглашению.' : 'Вы снова отображаетесь в разделе «Люди».' });
+        }).catch((err) => showToast({ title: 'Не удалось изменить настройку', text: err.message }));
         break;
       }
       case 'tag-select': {

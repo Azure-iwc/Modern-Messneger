@@ -29,13 +29,25 @@ function createRepo(db) {
       tag: row.user_tag || null,
       tagServerId: row.tag_server_id ?? null,
       tagEnabled: row.tag_enabled !== undefined ? !!row.tag_enabled : true,
+      hiddenFromPeople: !!row.hidden_from_people,
       createdAt: iso(row.created_at), lastSeenAt: iso(row.last_seen_at)
     };
+  }
+
+  // Метаданные вложения хранятся на сервере строкой JSON; сам файл — локально у отправителя.
+  function parseAttachment(v) {
+    if (!v) return null;
+    if (typeof v === 'object') return v;
+    try {
+      const a = JSON.parse(String(v));
+      return a && typeof a === 'object' && !Array.isArray(a) ? a : null;
+    } catch (_) { return null; }
   }
 
   function toMessage(row) {
     return {
       id: row.id, chatId: row.chat_id ?? null, senderId: row.sender_id, text: row.text, createdAt: iso(row.created_at),
+      attachment: parseAttachment(row.attachment),
       sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id), tag: row.sender_tag || null }
     };
   }
@@ -57,13 +69,13 @@ function createRepo(db) {
 
   async function findByUsername(usernameLc) {
     const r = await db.query(
-      'select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, ' + tagSql('u') + ' as user_tag, u.password_hash, u.created_at, u.last_seen_at from users u where u.username_lc = $1',
+      'select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, u.hidden_from_people, ' + tagSql('u') + ' as user_tag, u.password_hash, u.created_at, u.last_seen_at from users u where u.username_lc = $1',
       [usernameLc]);
     return r.rows[0] || null;
   }
 
   async function getUserById(id) {
-    const r = await db.query('select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, ' + tagSql('u') + ' as user_tag, u.created_at, u.last_seen_at from users u where u.id = $1', [id]);
+    const r = await db.query('select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, u.hidden_from_people, ' + tagSql('u') + ' as user_tag, u.created_at, u.last_seen_at from users u where u.id = $1', [id]);
     return r.rows[0] || null;
   }
 
@@ -74,7 +86,7 @@ function createRepo(db) {
   }
 
   async function countUsers() {
-    const r = await db.query('select count(*)::int as n from users where banned_at is null');
+    const r = await db.query('select count(*)::int as n from users where banned_at is null and not hidden_from_people');
     return r.rows[0].n;
   }
 
@@ -84,6 +96,7 @@ function createRepo(db) {
     if (patch.displayName !== undefined) { params.push(patch.displayName); sets.push('display_name = $' + params.length); }
     if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
     if (patch.avatarId !== undefined) { params.push(patch.avatarId); sets.push('avatar_id = $' + params.length); }
+    if (patch.hiddenFromPeople !== undefined) { params.push(!!patch.hiddenFromPeople); sets.push('hidden_from_people = $' + params.length); }
     if (!sets.length) return getUserById(userId);
     await db.query('update users set ' + sets.join(', ') + ' where id = $1', params);
     return getUserById(userId);
@@ -93,13 +106,13 @@ function createRepo(db) {
     const needle = normUsername(search).replace(/\s+/g, ' ');
     const pattern = '%' + escapeLike(needle) + '%';
     const r = await db.query(
-      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, ` + tagSql('u') + ` as user_tag, u.created_at, u.last_seen_at,
+      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.hidden_from_people, ` + tagSql('u') + ` as user_tag, u.created_at, u.last_seen_at,
               (select cm.chat_id::int from chat_members cm
                  join chats c on c.id = cm.chat_id and c.kind = 'direct'
                  join chat_members mine on mine.chat_id = cm.chat_id and mine.user_id = $1
                 where cm.user_id = u.id limit 1) as direct_chat_id
          from users u
-        where u.id <> $1 and u.banned_at is null and (u.username_lc like $2 or lower(u.display_name) like $2)
+        where u.id <> $1 and u.banned_at is null and not u.hidden_from_people and (u.username_lc like $2 or lower(u.display_name) like $2)
         order by (u.username_lc = $3) desc, u.username_lc
         limit 60`,
       [meId, pattern, needle]);
@@ -182,7 +195,7 @@ function createRepo(db) {
       unread: row.unread || 0,
       lastReadMessageId: mine ? mine.lastReadMessageId : 0,
       peerLastReadMessageId: row.kind === 'direct' && peer ? peer.lastReadMessageId : null,
-      lastMessage: row.lm_id ? { id: row.lm_id, text: row.lm_text, senderId: row.lm_sender_id, senderName: row.lm_sender_name || '', createdAt: iso(row.lm_created_at) } : null,
+      lastMessage: row.lm_id ? { id: row.lm_id, text: row.lm_text, attachment: parseAttachment(row.lm_attachment), senderId: row.lm_sender_id, senderName: row.lm_sender_name || '', createdAt: iso(row.lm_created_at) } : null,
       createdBy: row.created_by ?? null,
       createdAt: iso(row.created_at)
     };
@@ -201,15 +214,15 @@ function createRepo(db) {
       `select c.id::int as id, c.kind, c.title, c.created_by::int as created_by, c.created_at, c.community_id::int as community_id,
               c.avatar_id::int as avatar_id, cm.last_read_message_id::int as my_last_read,
               comm.title as community_title, comm.owner_id::int as community_owner_id,
-              lm.id::int as lm_id, lm.text as lm_text, lm.sender_id::int as lm_sender_id,
+              lm.id::int as lm_id, lm.text as lm_text, lm.sender_id::int as lm_sender_id, lm.attachment as lm_attachment,
               lm.created_at as lm_created_at, lu.display_name as lm_sender_name,
-              (select count(*)::int from messages m
+              (select count(*)::int as unread from messages m
                 where m.chat_id = c.id and m.sender_id <> $1 and m.id > cm.last_read_message_id) as unread
          from chat_members cm
          join chats c on c.id = cm.chat_id
          left join communities comm on comm.id = c.community_id
          left join lateral (
-           select m.id, m.text, m.sender_id, m.created_at from messages m where m.chat_id = c.id order by m.id desc limit 1
+           select m.id, m.text, m.sender_id, m.created_at, m.attachment from messages m where m.chat_id = c.id order by m.id desc limit 1
          ) lm on true
          left join users lu on lu.id = lm.sender_id
         where cm.user_id = $1${extra}
@@ -272,7 +285,7 @@ function createRepo(db) {
 
   /* ---------- Сообщения чатов ---------- */
   const MESSAGE_SELECT =
-    `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.created_at,
+    `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.attachment, m.created_at,
             u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
        from messages m join users u on u.id = m.sender_id `;
 
@@ -301,11 +314,12 @@ function createRepo(db) {
     return { messages: rows.map(toMessage), hasMore };
   }
 
-  async function insertMessage(chatId, senderId, text) {
+  async function insertMessage(chatId, senderId, text, attachment) {
+    const attachmentJson = attachment ? JSON.stringify(attachment) : null;
     return db.tx(async (q) => {
       const ins = await q.query(
-        'insert into messages (chat_id, sender_id, text) values ($1, $2, $3) returning id::int as id, chat_id::int as chat_id, sender_id::int as sender_id, text, created_at',
-        [chatId, senderId, text]);
+        'insert into messages (chat_id, sender_id, text, attachment) values ($1, $2, $3, $4) returning id::int as id, chat_id::int as chat_id, sender_id::int as sender_id, text, attachment, created_at',
+        [chatId, senderId, text, attachmentJson]);
       const row = ins.rows[0];
       await q.query(
         'update chat_members set last_read_message_id = greatest(last_read_message_id, $3) where chat_id = $1 and user_id = $2',
@@ -337,7 +351,7 @@ function createRepo(db) {
       isOwner, subscribed: !!row.subscribed, canPost: isOwner,
       subscribersCount: row.subscribers_count || 0, unread: row.unread || 0,
       lastReadMessageId: row.my_last_read || 0,
-      lastMessage: row.lm_id ? { id: row.lm_id, text: row.lm_text, senderId: row.lm_sender_id, senderName: row.lm_sender_name || '', createdAt: iso(row.lm_created_at) } : null,
+      lastMessage: row.lm_id ? { id: row.lm_id, text: row.lm_text, attachment: parseAttachment(row.lm_attachment), senderId: row.lm_sender_id, senderName: row.lm_sender_name || '', createdAt: iso(row.lm_created_at) } : null,
       createdAt: iso(row.created_at)
     };
   }
@@ -351,11 +365,11 @@ function createRepo(db) {
            (case when sub.channel_id is not null then
               (select count(*)::int from channel_messages m where m.channel_id = c.id and m.id > sub.last_read_message_id and m.sender_id <> $1)
             else 0 end) as unread,
-           lm.id::int as lm_id, lm.text as lm_text, lm.sender_id::int as lm_sender_id, lm.created_at as lm_created_at, lu.display_name as lm_sender_name
+           lm.id::int as lm_id, lm.text as lm_text, lm.attachment as lm_attachment, lm.sender_id::int as lm_sender_id, lm.created_at as lm_created_at, lu.display_name as lm_sender_name
       from channels c
       join users u on u.id = c.owner_id
       left join channel_subscribers sub on sub.channel_id = c.id and sub.user_id = $1
-      left join lateral (select m.id, m.text, m.sender_id, m.created_at from channel_messages m where m.channel_id = c.id order by m.id desc limit 1) lm on true
+      left join lateral (select m.id, m.text, m.attachment, m.sender_id, m.created_at from channel_messages m where m.channel_id = c.id order by m.id desc limit 1) lm on true
       left join users lu on lu.id = lm.sender_id`;
 
   async function listChannels(viewerId, opts) {
@@ -414,7 +428,7 @@ function createRepo(db) {
   }
 
   const CHANNEL_MESSAGE_SELECT =
-    `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.created_at,
+    `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.attachment, m.created_at,
             u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
        from channel_messages m join users u on u.id = m.sender_id `;
 
@@ -438,11 +452,12 @@ function createRepo(db) {
     return { messages: r.rows.slice(0, lim).reverse().map(toChannelMessage), hasMore };
   }
 
-  async function insertChannelMessage(channelId, senderId, text) {
+  async function insertChannelMessage(channelId, senderId, text, attachment) {
+    const attachmentJson = attachment ? JSON.stringify(attachment) : null;
     return db.tx(async (q) => {
       const ins = await q.query(
-        'insert into channel_messages (channel_id, sender_id, text) values ($1, $2, $3) returning id::int as id, channel_id::int as channel_id, sender_id::int as sender_id, text, created_at',
-        [channelId, senderId, text]);
+        'insert into channel_messages (channel_id, sender_id, text, attachment) values ($1, $2, $3, $4) returning id::int as id, channel_id::int as channel_id, sender_id::int as sender_id, text, attachment, created_at',
+        [channelId, senderId, text, attachmentJson]);
       const row = ins.rows[0];
       // Автор автоматически прочитал всё до своего поста включительно; у остальных новый пост станет непрочитанным.
       await q.query('update channel_subscribers set last_read_message_id = greatest(last_read_message_id, $3) where channel_id = $1 and user_id = $2', [channelId, senderId, row.id]);
@@ -786,7 +801,7 @@ function createRepo(db) {
   }
 
   const SERVER_MESSAGE_SELECT =
-    `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.created_at,
+    `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.attachment, m.created_at,
             u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
        from server_messages m join users u on u.id = m.sender_id `;
 
@@ -810,11 +825,12 @@ function createRepo(db) {
     return { messages: r.rows.slice(0, lim).reverse().map(toServerMessage), hasMore };
   }
 
-  async function insertServerMessage(channelId, senderId, text) {
+  async function insertServerMessage(channelId, senderId, text, attachment) {
+    const attachmentJson = attachment ? JSON.stringify(attachment) : null;
     return db.tx(async (q) => {
       const ins = await q.query(
-        'insert into server_messages (channel_id, sender_id, text) values ($1, $2, $3) returning id::int as id, channel_id::int as channel_id, sender_id::int as sender_id, text, created_at',
-        [channelId, senderId, text]);
+        'insert into server_messages (channel_id, sender_id, text, attachment) values ($1, $2, $3, $4) returning id::int as id, channel_id::int as channel_id, sender_id::int as sender_id, text, attachment, created_at',
+        [channelId, senderId, text, attachmentJson]);
       const row = ins.rows[0];
       await q.query(
         `insert into server_reads (channel_id, user_id, last_read_message_id) values ($1, $2, $3)

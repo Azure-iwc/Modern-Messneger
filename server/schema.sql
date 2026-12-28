@@ -167,3 +167,12 @@ create table if not exists server_reads (
 alter table servers add column if not exists tag text;
 alter table users add column if not exists tag_server_id bigint references servers(id) on delete set null;
 alter table users add column if not exists tag_enabled boolean not null default true;
+
+-- Приватность: скрыть себя из вкладки «Люди» (другие не видят в списке пользователей).
+alter table users add column if not exists hidden_from_people boolean not null default false;
+
+-- Вложения сообщений: на сервере хранятся только метаданные (id, вид, имя, размер, тип).
+-- Сами файлы, фото, видео и стикеры лежат локально у отправителя и передаются получателю напрямую (P2P).
+alter table messages add column if not exists attachment text;
+alter table channel_messages add column if not exists attachment text;
+alter table server_messages add column if not exists attachment text;
