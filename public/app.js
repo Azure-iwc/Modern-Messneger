@@ -1566,6 +1566,7 @@
       })() +
       '<section class="set-group" id="privacyGroup"><h3>Приватность</h3>' +
         '<div class="toggle-row"><div class="tl"><b>Скрыть меня из «Люди»</b><span>Другие пользователи не увидят вас в списке людей. Написать вам можно по ссылке-приглашению.</span></div>' + switchBtn('swHidden', 'toggle-hidden-people', !!u.hiddenFromPeople, 'Скрыть меня из раздела Люди') + '</div>' +
+        (!NATIVE ? '<p class="set-note">Отправка фото, видео, файлов и стикеров доступна только в приложениях Modern messenger для ПК и Android — в веб-версии она отключена.</p>' : '') +
       '</section>' +
       '<section class="set-group"><h3>Цвет акцента</h3><div class="swatches">' + swatches + '</div>' +
         '<p class="set-note">Акцент меняет цвет плитки «Сообщения», кнопок, своих сообщений и активных элементов. Хранится в этом браузере.</p></section>' +
@@ -3719,8 +3720,12 @@
   }
 
   /* ---------- Отправка файлов, фото, видео и стикеров ---------- */
+  // Отправка вложений доступна только в нативных приложениях (ПК / Android): там файлы хранятся
+  // локально на устройстве. В веб-версии она отключена — кнопки вложений скрываются при запуске.
+  function attachmentSendingEnabled() { return NATIVE; }
   let attachTarget = null;
   function pickAttachment(ctx, asSticker) {
+    if (!attachmentSendingEnabled()) return;
     attachTarget = { ctx: ctx || 'chat', sticker: !!asSticker };
     let inp = $('#attachFile');
     if (!inp) {
@@ -3734,6 +3739,10 @@
     inp.value = '';
     inp.click();
   }
+  function syncAttachmentButtons() {
+    if (attachmentSendingEnabled()) return;
+    $$('.attach-btn').forEach((el) => { el.hidden = true; el.remove(); });
+  }
   async function onAttachPicked(e) {
     const inp = e.target;
     const files = Array.from(inp.files || []);
@@ -3743,6 +3752,7 @@
     for (const file of files) await sendFileAttachment(tgt, file);
   }
   async function sendFileAttachment(tgt, file) {
+    if (!attachmentSendingEnabled()) return;
     const kind = attachmentKind(file, tgt.sticker);
     if (!kind) { showToast({ title: 'Стикер должен быть картинкой', text: 'Выберите PNG, JPG, WebP или GIF.' }); return; }
     if (!file.size) { showToast({ title: 'Пустой файл', text: 'Выберите другой файл.' }); return; }
@@ -4149,6 +4159,7 @@
   }
   function init() {
     populateEmoji(); applyPrefs(); tickClock();
+    syncAttachmentButtons();
     setAuthMode('login');
     setInterval(tickClock, 15000);
     setInterval(flipTiles, 8000);

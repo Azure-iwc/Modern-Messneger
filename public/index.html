@@ -89,8 +89,8 @@
         <button class="btn" data-action="to-people">Открыть «Люди»</button>
       </div>
 <form class="composer" id="composer" autocomplete="off">
-  <button type="button" class="icon-btn" id="attachBtn" data-action="attach-file" data-ctx="chat" aria-label="Прикрепить файл или фото" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
-  <button type="button" class="icon-btn" id="stickerBtn" data-action="attach-sticker" data-ctx="chat" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
+  <button type="button" class="icon-btn attach-btn" id="attachBtn" data-action="attach-file" data-ctx="chat" aria-label="Прикрепить файл или фото" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
+  <button type="button" class="icon-btn attach-btn" id="stickerBtn" data-action="attach-sticker" data-ctx="chat" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
   <button type="button" class="icon-btn" id="emojiBtn" data-action="toggle-emoji" aria-label="Эмодзи" aria-expanded="false" aria-controls="emojiPanel"><svg class="ic" aria-hidden="true"><use href="#i-emoji"/></svg></button>
         <div class="emoji-panel" id="emojiPanel" role="group" aria-label="Выбор эмодзи" hidden></div>
         <textarea id="msgInput" rows="1" placeholder="Введите сообщение" aria-label="Текст сообщения" maxlength="4000"></textarea>
@@ -149,8 +149,8 @@
     <div class="channel-info" id="channelInfo"></div>
     <div class="msgs" id="channelMsgs" tabindex="0" aria-label="Публикации канала"></div>
 <form class="composer" id="channelComposer" autocomplete="off" hidden>
-  <button type="button" class="icon-btn" id="channelAttachBtn" data-action="attach-file" data-ctx="channel" aria-label="Прикрепить файл или фото к посту" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
-  <button type="button" class="icon-btn" id="channelStickerBtn" data-action="attach-sticker" data-ctx="channel" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
+  <button type="button" class="icon-btn attach-btn" id="channelAttachBtn" data-action="attach-file" data-ctx="channel" aria-label="Прикрепить файл или фото к посту" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
+  <button type="button" class="icon-btn attach-btn" id="channelStickerBtn" data-action="attach-sticker" data-ctx="channel" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
   <textarea id="channelInput" rows="1" placeholder="Новый пост в канале" aria-label="Текст поста" maxlength="4000"></textarea>
       <button type="submit" class="send-btn" id="channelSendBtn" aria-label="Опубликовать пост" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
     </form>
@@ -219,8 +219,8 @@
         <header class="chat-head" id="serverChannelHead"></header>
         <div class="msgs" id="serverMsgs" tabindex="0" aria-label="Сообщения канала"></div>
 <form class="composer" id="serverComposer" autocomplete="off" hidden>
-  <button type="button" class="icon-btn" id="serverAttachBtn" data-action="attach-file" data-ctx="server" aria-label="Прикрепить файл или фото" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
-  <button type="button" class="icon-btn" id="serverStickerBtn" data-action="attach-sticker" data-ctx="server" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
+  <button type="button" class="icon-btn attach-btn" id="serverAttachBtn" data-action="attach-file" data-ctx="server" aria-label="Прикрепить файл или фото" title="Прикрепить файл, фото или видео"><svg class="ic" aria-hidden="true"><use href="#i-attach"/></svg></button>
+  <button type="button" class="icon-btn attach-btn" id="serverStickerBtn" data-action="attach-sticker" data-ctx="server" aria-label="Отправить стикер" title="Отправить стикер"><svg class="ic" aria-hidden="true"><use href="#i-sticker"/></svg></button>
   <textarea id="serverInput" rows="1" placeholder="Сообщение в канал" aria-label="Текст сообщения" maxlength="4000"></textarea>
           <button type="submit" class="send-btn" id="serverSendBtn" aria-label="Отправить сообщение" disabled><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg></button>
         </form>
@@ -345,6 +345,6 @@
   <button type="button" class="toast-close" data-action="toast-close" aria-label="Закрыть уведомление"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
 </div>
 <noscript><p style="padding:24px;color:#fff;background:#111">Для работы Modern messenger нужен JavaScript.</p></noscript>
-<script src="/app.js?v=9"></script>
+<script src="/app.js?v=10"></script>
 </body>
 </html>
