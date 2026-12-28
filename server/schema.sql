@@ -162,3 +162,8 @@ create table if not exists server_reads (
   last_read_message_id bigint not null default 0,
   primary key (channel_id, user_id)
 );
+
+-- Тег сервера (короткая метка рядом с именем аккаунта) и выбранный тег в профиле пользователя
+alter table servers add column if not exists tag text;
+alter table users add column if not exists tag_server_id bigint references servers(id) on delete set null;
+alter table users add column if not exists tag_enabled boolean not null default true;

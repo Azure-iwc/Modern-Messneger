@@ -660,3 +660,19 @@ body[data-theme="light"] .person-tile:hover{outline-color:rgba(0,0,0,.45)}
   .call-name{font-size:22px}
 }
 
+/* ---------- Тег сервера рядом с именем ---------- */
+.utag{display:inline-block; vertical-align:middle; margin:0 4px 0 2px; padding:1px 6px; font-size:11px; font-weight:600; letter-spacing:.04em; line-height:1.5;
+  background:var(--accent); color:var(--accent-ink); white-space:nowrap; text-transform:uppercase; border-radius:2px}
+.sv-meta .utag,.r-name .utag{font-weight:600}
+.p-name .utag{background:rgba(0,0,0,.28); color:inherit; margin-left:5px}
+.member-body .utag{font-size:10.5px; padding:0 5px}
+.bubble-author .utag{background:rgba(255,255,255,.18); color:inherit; margin-left:4px}
+.ci-name .utag{font-size:10.5px; padding:0 5px}
+.tag-options{display:flex; flex-direction:column; gap:4px; margin-top:10px}
+.tag-option{display:flex; align-items:center; gap:10px; padding:10px 12px; text-align:left; background:var(--bg-2); border:1px solid var(--line); color:var(--fg); font-size:14.5px}
+.tag-option:hover{background:var(--bg-3)}
+.tag-option[aria-checked="true"]{border-color:var(--accent); box-shadow:inset 4px 0 0 var(--accent); background:var(--bg-3)}
+.tag-option .utag{margin:0}
+.tag-option-mark{display:inline-block; width:30px; text-align:center; color:var(--fg-3)}
+.tag-option-title{flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+

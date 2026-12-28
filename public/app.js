@@ -104,7 +104,8 @@
     user: null, users: new Map(), online: new Set(), chats: new Map(),
     messages: new Map(), hasMore: new Map(), typing: new Map(), drafts: new Map(), pending: [],
     channels: new Map(), communities: new Map(), channelMessages: new Map(), channelHasMore: new Map(),
-    servers: new Map(), serverMessages: new Map(), serverHasMore: new Map(), serverMembers: new Map()
+    servers: new Map(), serverMessages: new Map(), serverHasMore: new Map(), serverMembers: new Map(),
+    tagOptions: { tags: [], selectedServerId: null, enabled: true }
   };
   let prefs;
   try { prefs = Object.assign({ theme: 'dark', accent: '#1BA1E2', sound: true, notifications: true }, JSON.parse(localStorage.getItem(PREF_KEY) || '{}')); }
@@ -300,6 +301,23 @@
   function avatarSpan(cls, entity, extra) {
     const color = entityColor(entity);
     return '<span class="' + cls + '" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + entityAvatar(entity) + (extra || '') + '</span>';
+  }
+  // Тег сервера рядом с именем: небольшая плашка «TAG».
+  function tagBadge(entity) {
+    const tag = entity && entity.tag ? String(entity.tag) : '';
+    if (!tag) return '';
+    return '<span class="utag" title="Тег сервера">' + esc(tag) + '</span>';
+  }
+  function serverTagBadge(sv) {
+    return sv && sv.tag ? '<span class="utag sv-tag" title="Тег сервера">' + esc(sv.tag) + '</span>' : '';
+  }
+  async function loadMyTags() {
+    if (!data.user) return;
+    try {
+      const res = await api('GET', '/api/me/tags');
+      data.tagOptions = { tags: res.tags || [], selectedServerId: res.selectedServerId ?? null, enabled: res.enabled !== false };
+      if (ui.pane === 'settings') renderPane();
+    } catch (e) { /* необязательные данные */ }
   }
   /* Каналы и сообщества: общие помощники */
   function subscribedChannels() {
@@ -698,21 +716,35 @@
       case 'profile:update': {
         const prev = data.users.get(msg.user.id) || {};
         upsertUser(Object.assign({}, prev, msg.user));
+        const ut = msg.user.tag || null;
         data.chats.forEach((c) => {
-          if (c.peer && c.peer.id === msg.user.id) { c.peer.displayName = msg.user.displayName; c.peer.color = msg.user.color; c.peer.avatarUrl = msg.user.avatarUrl || null; c.title = msg.user.displayName; c.avatarColor = msg.user.color; }
-          if (c.members) c.members.forEach((m) => { if (m.id === msg.user.id) { m.displayName = msg.user.displayName; m.color = msg.user.color; m.avatarUrl = msg.user.avatarUrl || null; } });
-          (data.messages.get(c.id) || []).forEach((m) => { if (m.senderId === msg.user.id && m.sender) { m.sender.displayName = msg.user.displayName; m.sender.color = msg.user.color; m.sender.avatarUrl = msg.user.avatarUrl || null; } });
+          if (c.peer && c.peer.id === msg.user.id) { c.peer.displayName = msg.user.displayName; c.peer.color = msg.user.color; c.peer.avatarUrl = msg.user.avatarUrl || null; c.peer.tag = ut; c.title = msg.user.displayName; c.avatarColor = msg.user.color; }
+          if (c.members) c.members.forEach((m) => { if (m.id === msg.user.id) { m.displayName = msg.user.displayName; m.color = msg.user.color; m.avatarUrl = msg.user.avatarUrl || null; m.tag = ut; } });
+          (data.messages.get(c.id) || []).forEach((m) => { if (m.senderId === msg.user.id && m.sender) { m.sender.displayName = msg.user.displayName; m.sender.color = msg.user.color; m.sender.avatarUrl = msg.user.avatarUrl || null; m.sender.tag = ut; } });
         });
         data.channels.forEach((ch) => { if (ch.owner && ch.owner.id === msg.user.id) Object.assign(ch.owner, { displayName: msg.user.displayName, color: msg.user.color, avatarUrl: msg.user.avatarUrl || null }); });
         data.communities.forEach((com) => {
           if (com.owner && com.owner.id === msg.user.id) Object.assign(com.owner, { displayName: msg.user.displayName, color: msg.user.color, avatarUrl: msg.user.avatarUrl || null });
-          if (com.members) com.members.forEach((m) => { if (m.id === msg.user.id) { m.displayName = msg.user.displayName; m.color = msg.user.color; m.avatarUrl = msg.user.avatarUrl || null; } });
+          if (com.members) com.members.forEach((m) => { if (m.id === msg.user.id) { m.displayName = msg.user.displayName; m.color = msg.user.color; m.avatarUrl = msg.user.avatarUrl || null; m.tag = ut; } });
         });
         data.servers.forEach((sv) => {
           if (sv.owner && sv.owner.id === msg.user.id) Object.assign(sv.owner, { displayName: msg.user.displayName, color: msg.user.color, avatarUrl: msg.user.avatarUrl || null });
-          if (sv.members) sv.members.forEach((m) => { if (m.id === msg.user.id) { m.displayName = msg.user.displayName; m.color = msg.user.color; m.avatarUrl = msg.user.avatarUrl || null; } });
+          if (sv.members) sv.members.forEach((m) => { if (m.id === msg.user.id) { m.displayName = msg.user.displayName; m.color = msg.user.color; m.avatarUrl = msg.user.avatarUrl || null; m.tag = ut; } });
         });
-        if (data.user && msg.user.id === data.user.id && msg.user.isAdmin !== undefined) data.user.isAdmin = !!msg.user.isAdmin;
+        (data.serverMessages || new Map()).forEach((list) => { (list || []).forEach((m) => { if (m.senderId === msg.user.id && m.sender) { m.sender.displayName = msg.user.displayName; m.sender.color = msg.user.color; m.sender.avatarUrl = msg.user.avatarUrl || null; m.sender.tag = ut; } }); });
+        (data.channelMessages || new Map()).forEach((list) => { (list || []).forEach((m) => { if (m.senderId === msg.user.id && m.sender) { m.sender.displayName = msg.user.displayName; m.sender.color = msg.user.color; m.sender.avatarUrl = msg.user.avatarUrl || null; m.sender.tag = ut; } }); });
+        if (ui.peopleList) ui.peopleList.forEach((u) => { if (u.id === msg.user.id) { u.displayName = msg.user.displayName; u.color = msg.user.color; u.avatarUrl = msg.user.avatarUrl || null; u.tag = ut; } });
+        if (ui.adminUsers) ui.adminUsers.forEach((u) => { if (u.id === msg.user.id) { u.displayName = msg.user.displayName; u.color = msg.user.color; u.avatarUrl = msg.user.avatarUrl || null; u.tag = ut; } });
+        if (data.user && msg.user.id === data.user.id) {
+          Object.assign(data.user, {
+            displayName: msg.user.displayName, color: msg.user.color, avatarUrl: msg.user.avatarUrl || null,
+            tag: ut, tagServerId: msg.user.tagServerId !== undefined ? msg.user.tagServerId : data.user.tagServerId,
+            tagEnabled: msg.user.tagEnabled !== undefined ? !!msg.user.tagEnabled : data.user.tagEnabled,
+            isAdmin: msg.user.isAdmin !== undefined ? !!msg.user.isAdmin : data.user.isAdmin
+          });
+          renderChip();
+        }
+        if (ui.serverMembersOpen && ui.screen === 'serverView') renderServerMembers();
         refreshCatalogViews();
         if (ui.screen === 'people') renderPeople();
         if (ui.screen === 'hub' && ui.loadedChat) renderChat({ keepScroll: true });
@@ -726,6 +758,7 @@
       }
       case 'server:new': {
         storeServer(msg.server);
+        loadMyTags();
         refreshCatalogViews();
         if (ui.screen === 'start') renderStart();
         break;
@@ -742,11 +775,21 @@
           }
         }
         refreshCatalogViews();
+        loadMyTags();
+        if (ui.screen === 'serverView' && ui.serverMembersOpen && ui.serverId === msg.server.id) {
+          api('GET', '/api/servers/' + msg.server.id).then((res) => {
+            if (res && res.server && res.server.members) {
+              setServerMembers(msg.server.id, res.server.members);
+              if (ui.screen === 'serverView' && ui.serverId === msg.server.id && ui.serverMembersOpen) renderServerMembers();
+            }
+          }).catch(() => {});
+        }
         break;
       }
       case 'server:removed': {
         data.servers.delete(msg.serverId);
         data.serverMembers.delete(msg.serverId);
+        loadMyTags();
         if (ui.screen === 'serverView' && ui.serverId === msg.serverId) {
           ui.serverId = null; ui.serverChannelId = null; ui.serverMembersOpen = false;
           showScreen('servers');
@@ -929,12 +972,13 @@
 
   function renderChip() {
     const chip = $('#userChip'); if (!chip || !data.user) return;
-    const sig = data.user.id + '|' + data.user.displayName + '|' + data.user.color + '|' + (data.user.avatarUrl || '');
+    const sig = data.user.id + '|' + data.user.displayName + '|' + data.user.color + '|' + (data.user.avatarUrl || '') + '|' + (data.user.tag || '');
     if (chip.dataset.sig === sig) return;
     chip.dataset.sig = sig;
     chip.innerHTML = '<span class="ava" style="background:' + data.user.color + ';color:' + inkFor(data.user.color) + '" aria-hidden="true">' + entityAvatar(data.user) + '</span>' +
-      '<span class="who"><b>' + esc(data.user.displayName) + '</b><span>#' + esc(data.user.username) + '</span></span>';
+      '<span class="who"><b>' + esc(data.user.displayName) + '</b>' + tagBadge(data.user) + '<span>#' + esc(data.user.username) + '</span></span>';
     chip.setAttribute('aria-label', 'Профиль ' + data.user.displayName + ': открыть настройки');
+    chip.title = 'Профиль: ' + data.user.displayName + ' (@' + data.user.username + ')';
   }
   function chatTileHTML(chat, size) {
     const unread = chat.unread > 0 ? '<span class="tile-badge" aria-hidden="true">' + (chat.unread > 99 ? '99+' : chat.unread) + '</span>' : '';
@@ -1013,7 +1057,7 @@
       const label = u.displayName + ', #' + u.username + ', ' + status + '. Открыть личный чат';
       return '<button type="button" class="person-tile" data-action="open-user" data-id="' + u.id + '" style="--tile-bg:' + color + ';--tile-ink:' + inkFor(color) + '" data-ink="' + (inkFor(color) === '#141414' ? 'dark' : 'light') + '" aria-label="' + esc(label) + '">' +
         '<span class="p-ava" aria-hidden="true">' + entityAvatar(u) + (online ? '<span class="p-on"></span>' : '') + '</span>' +
-        '<span class="p-name">' + esc(u.displayName) + '</span><span class="p-role">#' + esc(u.username) + '</span><span class="p-role">' + esc(status) + '</span></button>';
+        '<span class="p-name">' + esc(u.displayName) + (u.tag ? ' ' + tagBadge(u) : '') + '</span><span class="p-role">#' + esc(u.username) + '</span><span class="p-role">' + esc(status) + '</span></button>';
     }).join('');
     if (!list.length) {
       empty.hidden = false;
@@ -1038,7 +1082,7 @@
     const dot = (c.kind === 'direct' && c.peer && uiOnline(c.peer.id, c.peer.online)) ? '<span class="ci-dot" aria-hidden="true"></span>' : '';
     return '<button type="button" class="chat-item" data-action="open-chat" data-id="' + c.id + '"' + (active ? ' aria-current="true"' : '') + ' aria-label="' + esc(title + (c.unread ? ', непрочитанных: ' + c.unread : '') + '. ' + previewText(c)) + '">' +
       '<span class="ci-ava' + (c.kind === 'group' ? ' group' : '') + '" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + chatAvatarInner(c) + dot + '</span>' +
-      '<span class="ci-body"><span class="ci-top"><span class="ci-name">' + esc(title) + '</span><span class="ci-time">' + time + '</span></span>' +
+      '<span class="ci-body"><span class="ci-top"><span class="ci-name">' + esc(title) + (c.kind === 'direct' && c.peer ? ' ' + tagBadge(c.peer) : '') + '</span><span class="ci-time">' + time + '</span></span>' +
       '<span class="ci-bottom"><span class="ci-preview' + (typing ? ' typing' : '') + '">' + esc(previewText(c)) + '</span>' + (c.unread ? '<span class="ci-badge">' + (c.unread > 99 ? '99+' : c.unread) + '</span>' : '') + '</span></span></button>';
   }
   function channelItemHTML(ch) {
@@ -1087,7 +1131,7 @@
     const mine = data.user && m.senderId === data.user.id;
     const key = mine ? 'me' : String(m.senderId);
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
-    const author = (!mine && chat.kind === 'group') ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + '</span>' : '';
+    const author = (!mine && chat.kind === 'group') ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + tagBadge(m.sender) : '') + '</span>' : '';
     const ticks = (mine && chat.kind === 'direct') ? '<span class="ticks' + (seenByPeer(chat, m.id) ? ' read' : '') + '" title="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '" aria-label="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '">' + (seenByPeer(chat, m.id) ? '✓✓' : '✓') + '</span>' : '';
     html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
       '<div class="bubble">' + author + '<span class="bubble-text">' + esc(m.text) + '</span></div>' +
@@ -1119,7 +1163,7 @@
       : '';
     head.innerHTML = '<button type="button" class="icon-btn chat-back" data-action="hub-back" aria-label="К списку чатов">' + icon('back') + '</button>' +
       '<span class="chat-avatar' + (chat.kind === 'group' ? ' group' : '') + '" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + chatAvatarInner(chat) + '</span>' +
-      '<div class="chat-meta"><h2>' + esc(title) + '</h2><p' + (typingText ? ' class="typing"' : '') + '>' + (typingText ? '' : dot) + '<span>' + esc(typingText || chatSubtitle(chat)) + '</span></p></div>' +
+      '<div class="chat-meta"><h2>' + esc(title) + (chat.kind === 'direct' && chat.peer ? ' ' + tagBadge(chat.peer) : '') + '</h2><p' + (typingText ? ' class="typing"' : '') + '>' + (typingText ? '' : dot) + '<span>' + esc(typingText || chatSubtitle(chat)) + '</span></p></div>' +
       '<div class="chat-actions">' + callBtns + '<button type="button" class="icon-btn" data-action="toggle-appbar" id="appbarBtn" aria-label="Команды чата" aria-expanded="' + (ui.appbar ? 'true' : 'false') + '" aria-controls="appbar">' + icon('more') + '</button></div>';
     if (keepHead) { const el = head.querySelector(keepHead); if (el) el.focus({ preventScroll: true }); }
 
@@ -1284,6 +1328,7 @@
     pane.setAttribute('aria-hidden', 'false');
     document.body.classList.add('pane-open');
     renderPane();
+    if (kind === 'settings') loadMyTags();
     setTimeout(() => {
       if (ui.pane !== kind) return;
       if (kind === 'search') { const i = $('#searchInput'); if (i) i.focus(); }
@@ -1451,6 +1496,21 @@
         '<p class="field-err" id="nameErr" role="alert"></p>' +
         '<div class="set-note">Цвет плитки и аватара</div><div class="swatches">' + swatchesColors + '</div>' +
         '<button type="button" class="btn ghost" data-action="copy-profile-link">' + icon('link') + 'Скопировать мою ссылку</button></section>' +
+      (function tagSection() {
+        const tOpts = data.tagOptions || { tags: [], selectedServerId: null, enabled: true };
+        if (!tOpts.tags.length) {
+          return '<section class="set-group" id="tagGroup"><h3>Тег сервера</h3>' +
+            '<p class="set-note">Пока нет доступных тегов. Тег появляется здесь после вступления на сервер, у которого есть тег (владелец или админ сервера задаёт его в настройках сервера).</p></section>';
+        }
+        const selected = tOpts.tags.find((t) => t.serverId === tOpts.selectedServerId) || null;
+        return '<section class="set-group" id="tagGroup"><h3>Тег сервера</h3>' +
+          '<div class="toggle-row"><div class="tl"><b>Показывать тег рядом с именем</b><span>' + (selected ? 'Выбран тег «' + esc(selected.tag) + '» с сервера «' + esc(selected.title) + '»' : 'Тег не выбран') + '</span></div>' +
+          switchBtn('swTag', 'toggle-tag', tOpts.enabled, 'Показывать тег рядом с именем') + '</div>' +
+          '<div class="tag-options" role="radiogroup" aria-label="Тег сервера в профиле">' +
+          '<button type="button" class="tag-option" data-action="tag-select" data-id="0" role="radio" aria-checked="' + (!selected ? 'true' : 'false') + '"><span class="tag-option-mark" aria-hidden="true">—</span><span class="tag-option-title">Не выбран</span></button>' +
+          tOpts.tags.map((t) => '<button type="button" class="tag-option" data-action="tag-select" data-id="' + t.serverId + '" role="radio" aria-checked="' + (tOpts.selectedServerId === t.serverId ? 'true' : 'false') + '"><span class="utag" aria-hidden="true">' + esc(t.tag) + '</span><span class="tag-option-title">' + esc(t.title) + '</span></button>').join('') +
+          '</div><p class="set-note">Тег показывается рядом с вашим именем в чатах, списке людей и на серверах. Выключите переключатель, чтобы скрыть тег, не удаляя выбор.</p></section>';
+      })() +
       '<section class="set-group"><h3>Цвет акцента</h3><div class="swatches">' + swatches + '</div>' +
         '<p class="set-note">Акцент меняет цвет плитки «Сообщения», кнопок, своих сообщений и активных элементов. Хранится в этом браузере.</p></section>' +
       '<section class="set-group"><h3>Тема</h3><div class="theme-row">' + themeCard('dark', 'Тёмная') + themeCard('light', 'Светлая') + '</div></section>' +
@@ -1916,7 +1976,7 @@
     const online = uiOnline(m.id, m.online);
     const isMe = data.user && m.id === data.user.id;
     return '<div class="member-row"><span class="member-ava" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + entityAvatar(m) + '</span>' +
-      '<span class="member-body"><b>' + esc(m.displayName) + (isMe ? ' (вы)' : '') + '</b><span>#' + esc(m.username) + ' · ' + (online ? 'в сети' : fmtLastSeen(m.lastSeenAt)) + '</span></span>' + role + '</div>';
+      '<span class="member-body"><b>' + esc(m.displayName) + (m.tag ? ' ' + tagBadge(m) : '') + (isMe ? ' (вы)' : '') + '</b><span>#' + esc(m.username) + ' · ' + (online ? 'в сети' : fmtLastSeen(m.lastSeenAt)) + '</span></span>' + role + '</div>';
   }
   function renderCommunity() {
     const com = data.communities.get(ui.communityId);
@@ -2426,7 +2486,7 @@
     const role = sv.myRole === 'owner' ? 'владелец' : sv.myRole === 'admin' ? 'админ' : sv.myRole === 'member' ? 'участник' : '';
     return '<div class="catalog-item"><button type="button" class="catalog-main" data-action="open-server" data-id="' + sv.id + '" aria-label="Открыть сервер ' + esc(title) + '">' +
       '<span class="r-ava" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + entityAvatar(serverEntity(sv)) + '</span>' +
-      '<span class="r-body"><span class="r-top"><span class="r-name">' + esc(title) + '</span><span class="r-time">' + (sv.unread ? sv.unread + ' ' + plural(sv.unread, 'новый', 'новых', 'новых') : '') + '</span></span>' +
+      '<span class="r-body"><span class="r-top"><span class="r-name">' + esc(title) + (sv.tag ? ' ' + serverTagBadge(sv) : '') + '</span><span class="r-time">' + (sv.unread ? sv.unread + ' ' + plural(sv.unread, 'новый', 'новых', 'новых') : '') + '</span></span>' +
       '<span class="r-text">' + esc(sv.description || 'Описание пока не добавлено') + '</span>' +
       '<span class="r-kind">' + members + ' ' + plural(members, 'участник', 'участника', 'участников') + ' · ' + chans + ' ' + plural(chans, 'канал', 'канала', 'каналов') + (role ? ' · ваша роль: ' + role : '') + '</span></span></button>' + action + '</div>';
   }
@@ -2447,6 +2507,7 @@
     if (ui.pane === 'serverJoin') closePane();
     ui.serverChannelId = null;
     await openServer(sv.id);
+    loadMyTags();
     showToast({ title: res.added ? 'Вы вступили на сервер' : 'Вы уже на этом сервере', text: '«' + serverTitle(sv) + '»' });
     return sv;
   }
@@ -2458,6 +2519,7 @@
       if (ui.screen === 'serverView' && ui.serverId === id) { ui.serverChannelId = null; await openServer(id); }
       else if (ui.screen === 'servers') { await loadServers(ui.serversQ).catch(() => {}); renderServers(); }
       else refreshCatalogViews();
+      loadMyTags();
       showToast({ title: 'Вы вступили на сервер', text: '«' + serverTitle(sv) + '»' });
     } catch (err) { showToast({ title: 'Не удалось вступить на сервер', text: err.message }); }
   }
@@ -2518,7 +2580,7 @@
     const role = sv.myRole === 'owner' ? 'владелец' : sv.myRole === 'admin' ? 'админ' : sv.myRole === 'member' ? 'участник' : '';
     head.innerHTML = '<button type="button" class="icon-btn" data-action="server-back" aria-label="К списку серверов">' + icon('back') + '</button>' +
       '<span class="sv-logo" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + entityAvatar(serverEntity(sv)) + '</span>' +
-      '<div class="sv-meta"><h2>' + esc(serverTitle(sv)) + '</h2><p>' + esc((sv.membersCount || 0) + ' ' + plural(sv.membersCount || 0, 'участник', 'участника', 'участников') + (role ? ' · ' + role : '')) + '</p></div>';
+      '<div class="sv-meta"><h2>' + esc(serverTitle(sv)) + (sv.tag ? ' ' + serverTagBadge(sv) : '') + '</h2><p>' + esc((sv.membersCount || 0) + ' ' + plural(sv.membersCount || 0, 'участник', 'участника', 'участников') + (role ? ' · ' + role : '')) + '</p></div>';
     renderServerChannels(sv);
     let foot = '';
     if (sv.isMember) {
@@ -2539,7 +2601,7 @@
     const mine = data.user && m.senderId === data.user.id;
     const key = mine ? 'me' : String(m.senderId);
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
-    const author = !mine ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + '</span>' : '';
+    const author = !mine ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + tagBadge(m.sender) : '') + '</span>' : '';
     html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
       '<div class="bubble">' + author + '<span class="bubble-text">' + esc(m.text) + '</span></div>' +
       '<span class="msg-meta">' + fmtTime(t) + '</span></div>';
@@ -2685,7 +2747,7 @@
         if (canKick && (m.role !== 'admin' || sv.isOwner || (me && me.isAdmin))) acts += '<button type="button" class="sv-mem-act danger" data-action="server-member-kick" data-id="' + m.id + '" aria-label="Исключить ' + esc(m.displayName) + '" title="Исключить">' + icon('leave') + '</button>';
       }
       html += '<div class="member-row"><span class="member-ava" style="background:' + (m.color || '#647687') + ';color:' + inkFor(m.color || '#647687') + '" aria-hidden="true">' + entityAvatar(m) + '</span>' +
-        '<span class="member-body"><b>' + esc(m.displayName) + (isMe ? ' (вы)' : '') + '</b><span>#' + esc(m.username) + ' · ' + (online ? 'в сети' : fmtLastSeen(m.lastSeenAt)) + '</span></span>' + role + acts + '</div>';
+        '<span class="member-body"><b>' + esc(m.displayName) + (m.tag ? ' ' + tagBadge(m) : '') + (isMe ? ' (вы)' : '') + '</b><span>#' + esc(m.username) + ' · ' + (online ? 'в сети' : fmtLastSeen(m.lastSeenAt)) + '</span></span>' + role + acts + '</div>';
     });
     html += '</div>';
     box.innerHTML = html;
@@ -2698,6 +2760,9 @@
       '<div class="field"><input id="srvTitle" type="text" maxlength="60" placeholder="например, Друзья" aria-label="Название сервера" aria-describedby="srvErr" value="' + esc(ui.svTitle || '') + '"></div>' +
       '<label class="set-note" for="srvDesc">Описание (необязательно)</label>' +
       '<div class="field"><input id="srvDesc" type="text" maxlength="300" placeholder="О чём сервер" aria-label="Описание сервера" value="' + esc(ui.svDesc || '') + '"></div>' +
+      '<label class="set-note" for="srvTag">Тег сервера (необязательно)</label>' +
+      '<div class="field"><input id="srvTag" type="text" maxlength="8" placeholder="например, DRU" aria-label="Тег сервера: до 8 символов" aria-describedby="srvErr" value="' + esc(ui.svTag || '') + '"></div>' +
+      '<p class="set-note">Короткий тег (1–8 букв, цифр или «_») участники смогут выбрать в настройках профиля и показывать рядом со своим именем.</p>' +
       '<p class="field-err" id="srvErr" role="alert"></p>' +
       '<div class="set-note">Цвет сервера</div>' + colorSwatches('set-srv-color', color) +
       '<button type="button" class="btn" data-action="create-server" id="createServerBtn"' + (ui.paneBusy ? ' disabled' : '') + '>' + icon('server') + (ui.paneBusy ? 'Создаём…' : 'Создать сервер') + '</button>';
@@ -2718,6 +2783,9 @@
       '<div class="field"><input id="srvEditTitle" type="text" maxlength="60" aria-label="Название сервера" aria-describedby="srvEditErr" value="' + esc(ui.svEditTitle) + '"></div>' +
       '<label class="set-note" for="srvEditDesc">Описание (необязательно)</label>' +
       '<div class="field"><input id="srvEditDesc" type="text" maxlength="300" aria-label="Описание сервера" value="' + esc(ui.svEditDesc) + '"></div>' +
+      '<label class="set-note" for="srvEditTag">Тег сервера (необязательно)</label>' +
+      '<div class="field"><input id="srvEditTag" type="text" maxlength="8" placeholder="например, DRU" aria-label="Тег сервера: до 8 символов" aria-describedby="srvEditErr" value="' + esc(ui.svEditTag || '') + '"></div>' +
+      '<p class="set-note">Тег показывается рядом с именами участников, выбравших его в настройках профиля. Пустое поле — убрать тег. Допустимы буквы, цифры и «_», до 8 символов.</p>' +
       '<p class="field-err" id="srvEditErr" role="alert"></p>' +
       '<div class="set-note">Цвет сервера</div>' + colorSwatches('set-srv-edit-color', color) +
       '<button type="button" class="btn" data-action="save-server-edit" id="saveServerEditBtn"' + (ui.paneBusy ? ' disabled' : '') + '>' + icon('check') + (ui.paneBusy ? 'Сохраняем…' : 'Сохранить') + '</button>';
@@ -2734,21 +2802,24 @@
   }
   async function createServer() {
     if (ui.paneBusy) return;
-    const ti = $('#srvTitle'), di = $('#srvDesc'), err = $('#srvErr');
+    const ti = $('#srvTitle'), di = $('#srvDesc'), tagi = $('#srvTag'), err = $('#srvErr');
     const title = ti ? ti.value.trim().replace(/\s+/g, ' ') : '';
     const description = di ? di.value.trim() : '';
-    ui.svTitle = ti ? ti.value : ''; ui.svDesc = di ? di.value : '';
+    const tagRaw = tagi ? tagi.value.trim() : '';
+    const tag = tagRaw.replace(/^#+/, '').trim().toUpperCase();
+    ui.svTitle = ti ? ti.value : ''; ui.svDesc = di ? di.value : ''; ui.svTag = tagi ? tagi.value : '';
     let message = '';
     if (!title) message = 'Введите название сервера.';
     else if (title.length > 60) message = 'Название: не длиннее 60 символов.';
     else if (description.length > 300) message = 'Описание: не длиннее 300 символов.';
+    else if (tag && !/^[A-ZА-ЯЁ0-9_]{1,8}$/.test(tag)) message = 'Тег сервера: 1–8 символов — буквы, цифры или «_», без пробелов.';
     if (err) err.textContent = message;
-    if (message) { if (ti) { ti.setAttribute('aria-invalid', message && !title ? 'true' : 'false'); ti.focus(); } return; }
+    if (message) { if (ti && !title) { ti.setAttribute('aria-invalid', 'true'); ti.focus(); } else if (tagi && /^Тег/.test(message)) { tagi.setAttribute('aria-invalid', 'true'); tagi.focus(); } return; }
     ui.paneBusy = true; const btn = $('#createServerBtn'); if (btn) { btn.disabled = true; btn.textContent = 'Создаём…'; }
     try {
-      const res = await api('POST', '/api/servers', { title, description, color: ui.svColor || CH_COLORS[0] });
+      const res = await api('POST', '/api/servers', { title, description, color: ui.svColor || CH_COLORS[0], tag: tag || '' });
       storeServer(res.server);
-      ui.svTitle = ''; ui.svDesc = ''; ui.svColor = null; ui.paneBusy = false;
+      ui.svTitle = ''; ui.svDesc = ''; ui.svTag = ''; ui.svColor = null; ui.paneBusy = false;
       closePane(); hideToast();
       ui.serverChannelId = null;
       await openServer(res.server.id);
@@ -2778,21 +2849,25 @@
   }
   async function saveServerEdit() {
     const sv = data.servers.get(ui.serverId); if (!sv || ui.paneBusy) return;
-    const ti = $('#srvEditTitle'), di = $('#srvEditDesc'), err = $('#srvEditErr');
+    const ti = $('#srvEditTitle'), di = $('#srvEditDesc'), tagi = $('#srvEditTag'), err = $('#srvEditErr');
     const title = ti ? ti.value.trim().replace(/\s+/g, ' ') : '';
     const description = di ? di.value.trim() : '';
-    ui.svEditTitle = ti ? ti.value : ''; ui.svEditDesc = di ? di.value : '';
+    const tagRaw = tagi ? tagi.value.trim() : '';
+    const tag = tagRaw.replace(/^#+/, '').trim().toUpperCase();
+    ui.svEditTitle = ti ? ti.value : ''; ui.svEditDesc = di ? di.value : ''; ui.svEditTag = tagi ? tagi.value : '';
     let message = '';
     if (!title) message = 'Введите название сервера.';
     else if (title.length > 60) message = 'Название: не длиннее 60 символов.';
     else if (description.length > 300) message = 'Описание: не длиннее 300 символов.';
+    else if (tag && !/^[A-ZА-ЯЁ0-9_]{1,8}$/.test(tag)) message = 'Тег сервера: 1–8 символов — буквы, цифры или «_», без пробелов.';
     if (err) err.textContent = message;
-    if (message) { if (ti && !title) { ti.setAttribute('aria-invalid', 'true'); ti.focus(); } return; }
+    if (message) { if (ti && !title) { ti.setAttribute('aria-invalid', 'true'); ti.focus(); } else if (tagi && /^Тег/.test(message)) { tagi.setAttribute('aria-invalid', 'true'); tagi.focus(); } return; }
     ui.paneBusy = true; const btn = $('#saveServerEditBtn'); if (btn) { btn.disabled = true; btn.textContent = 'Сохраняем…'; }
     try {
-      const res = await api('PATCH', '/api/servers/' + sv.id, { title, description, color: ui.svEditColor || sv.color });
+      const res = await api('PATCH', '/api/servers/' + sv.id, { title, description, color: ui.svEditColor || sv.color, tag: tag || '' });
       storeServer(res.server); if (res.server.members) setServerMembers(sv.id, res.server.members);
       ui.paneBusy = false; closePane(); renderServerView(); hideToast();
+      loadMyTags();
       showToast({ title: 'Сервер обновлён', text: '«' + res.server.title + '»' });
     } catch (e) {
       ui.paneBusy = false;
@@ -2834,7 +2909,7 @@
       await api('POST', '/api/servers/' + sv.id + '/leave', {});
       data.servers.delete(sv.id); data.serverMembers.delete(sv.id);
       ui.confirmLeaveServer = false; ui.serverId = null; ui.serverChannelId = null; ui.serverMembersOpen = false;
-      showScreen('servers');
+      showScreen('servers'); loadMyTags();
       showToast({ title: 'Вы покинули сервер', text: '«' + serverTitle(sv) + '»' });
     } catch (err) { ui.confirmLeaveServer = false; renderServerView(); showToast({ title: 'Не удалось покинуть сервер', text: err.message }); }
   }
@@ -2850,7 +2925,7 @@
       await api('DELETE', '/api/servers/' + sv.id);
       data.servers.delete(sv.id); data.serverMembers.delete(sv.id);
       ui.confirmDeleteServer = false; ui.serverId = null; ui.serverChannelId = null; ui.serverMembersOpen = false;
-      showScreen('servers');
+      showScreen('servers'); loadMyTags();
       showToast({ title: 'Сервер удалён', text: '«' + serverTitle(sv) + '»' });
     } catch (err) { ui.confirmDeleteServer = false; renderServerView(); showToast({ title: 'Не удалось удалить сервер', text: err.message }); }
   }
@@ -2929,7 +3004,7 @@
           if (!u.isAdmin) acts += '<button type="button" class="btn ghost admin-act' + (u.banned ? '' : ' ab-danger') + '" data-action="admin-toggle-ban" data-id="' + u.id + '" data-ban="' + (u.banned ? '1' : '0') + '">' + (u.banned ? 'Разблокировать' : 'Заблокировать') + '</button>';
         }
         return '<div class="admin-user"><span class="member-ava" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + entityAvatar(u) + '</span>' +
-          '<span class="member-body"><b>' + esc(u.displayName) + (isMe ? ' (вы)' : '') + ' ' + badges + '</b><span>#' + esc(u.username) + ' · сообщений: ' + (u.messagesCount || 0) + ' · ' + (u.banned ? 'заблокирован' : (online ? 'в сети' : fmtLastSeen(u.lastSeenAt))) + '</span></span>' +
+          '<span class="member-body"><b>' + esc(u.displayName) + (u.tag ? ' ' + tagBadge(u) : '') + (isMe ? ' (вы)' : '') + ' ' + badges + '</b><span>#' + esc(u.username) + ' · сообщений: ' + (u.messagesCount || 0) + ' · ' + (u.banned ? 'заблокирован' : (online ? 'в сети' : fmtLastSeen(u.lastSeenAt))) + '</span></span>' +
           '<span class="admin-user-acts">' + acts + '</span></div>';
       }).join('') : '<p class="set-note">' + (ui.adminQ ? 'Пользователи не найдены.' : 'Пользователей пока нет.') + '</p>') + '</div>';
   }
@@ -3283,8 +3358,29 @@
       case 'server-channel-new-open': ui.svChannelTitle = ''; ui.svChannelDesc = ''; openPane('serverChannel'); break;
       case 'server-edit-open': {
         const sv = data.servers.get(ui.serverId); if (!sv) break;
-        ui.svEditTitle = sv.title || ''; ui.svEditDesc = sv.description || ''; ui.svEditColor = sv.color || CH_COLORS[0];
+        ui.svEditTitle = sv.title || ''; ui.svEditDesc = sv.description || ''; ui.svEditColor = sv.color || CH_COLORS[0]; ui.svEditTag = sv.tag || '';
         openPane('serverEdit');
+        break;
+      }
+      case 'toggle-tag': {
+        const tOpts = data.tagOptions || { enabled: true };
+        api('PATCH', '/api/me/tag', { enabled: !tOpts.enabled }).then((res) => {
+          if (res.tagOptions) data.tagOptions = res.tagOptions;
+          if (res.user) { data.user = Object.assign({}, data.user, res.user); renderChip(); }
+          if (ui.pane === 'settings') renderPane();
+          showToast({ title: (!tOpts.enabled ? 'Тег включён' : 'Тег выключен'), text: (!tOpts.enabled ? 'Тег будет показываться рядом с вашим именем.' : 'Тег скрыт и больше не показывается рядом с именем.') });
+        }).catch((err) => showToast({ title: 'Не удалось изменить настройку тега', text: err.message }));
+        break;
+      }
+      case 'tag-select': {
+        const serverId = Number(t.dataset.id) || null;
+        api('PATCH', '/api/me/tag', { serverId }).then((res) => {
+          if (res.tagOptions) data.tagOptions = res.tagOptions;
+          if (res.user) { data.user = Object.assign({}, data.user, res.user); renderChip(); }
+          if (ui.pane === 'settings') renderPane();
+          const picked = serverId && data.tagOptions ? data.tagOptions.tags.find((x) => x.serverId === serverId) : null;
+          showToast({ title: picked ? 'Тег выбран' : 'Тег убран', text: picked ? 'Рядом с вашим именем появится «' + picked.tag + '».' : 'Тег сервера больше не показывается рядом с именем.' });
+        }).catch((err) => showToast({ title: 'Не удалось выбрать тег', text: err.message }));
         break;
       }
       case 'server-leave': leaveServer(); break;
@@ -3292,7 +3388,7 @@
       case 'load-older-server': loadOlderServerMessages(); break;
       case 'server-member-role': serverMemberRole(Number(t.dataset.id), t.dataset.role === 'admin' ? 'admin' : 'member'); break;
       case 'server-member-kick': serverMemberKick(Number(t.dataset.id)); break;
-      case 'open-create-server-pane': ui.svTitle = ''; ui.svDesc = ''; ui.svColor = CH_COLORS[0]; openPane('server'); break;
+      case 'open-create-server-pane': ui.svTitle = ''; ui.svDesc = ''; ui.svTag = ''; ui.svColor = CH_COLORS[0]; openPane('server'); break;
       case 'open-join-server-pane': ui.svCode = ''; openPane('serverJoin'); break;
       case 'set-srv-color': ui.svColor = t.dataset.color; renderPane(); focusPaneSel('.swatch[data-action="set-srv-color"][data-color="' + ui.svColor + '"]'); break;
       case 'set-srv-edit-color': ui.svEditColor = t.dataset.color; renderPane(); focusPaneSel('.swatch[data-action="set-srv-edit-color"][data-color="' + ui.svEditColor + '"]'); break;
@@ -3464,6 +3560,8 @@
     else if (t.id === 'callTextInput') { ui.callDraft = t.value; }
     else if (t.id === 'serversSearch') { ui.serversQ = t.value.trim(); loadServers(ui.serversQ); }
     else if (t.id === 'srvTitle') { ui.svTitle = t.value; t.removeAttribute('aria-invalid'); const err = $('#srvErr'); if (err) err.textContent = ''; }
+    else if (t.id === 'srvTag') { ui.svTag = t.value; t.removeAttribute('aria-invalid'); const err = $('#srvErr'); if (err) err.textContent = ''; }
+    else if (t.id === 'srvEditTag') { ui.svEditTag = t.value; t.removeAttribute('aria-invalid'); const err = $('#srvEditErr'); if (err) err.textContent = ''; }
     else if (t.id === 'srvDesc') { ui.svDesc = t.value; }
     else if (t.id === 'srvCode') { ui.svCode = t.value; t.removeAttribute('aria-invalid'); const err = $('#srvJoinErr'); if (err) err.textContent = ''; }
     else if (t.id === 'srvEditTitle') { ui.svEditTitle = t.value; t.removeAttribute('aria-invalid'); const err = $('#srvEditErr'); if (err) err.textContent = ''; }

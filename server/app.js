@@ -27,6 +27,17 @@ function pickColor(value) {
   return COLORS.includes(c) ? c : COLORS[Math.floor(Math.random() * COLORS.length)];
 }
 
+// Тег сервера: 1–8 символов — буквы (латиница/кириллица), цифры или «_». Пустое значение — тега нет.
+const SERVER_TAG_RE = /^[A-ZА-ЯЁ0-9_]{1,8}$/;
+function normServerTag(value) {
+  if (value === undefined || value === null) return { ok: true, tag: undefined };
+  if (typeof value !== 'string') return { ok: false, tag: null };
+  const t = value.trim().replace(/^#+/, '').trim().toUpperCase();
+  if (!t) return { ok: true, tag: null };
+  if (!SERVER_TAG_RE.test(t)) return { ok: false, tag: null };
+  return { ok: true, tag: t };
+}
+
 // Определяем тип изображения по сигнатуре файла, а не по заголовку Content-Type.
 function detectImageMime(buf) {
   if (!buf || !buf.length) return null;
@@ -168,6 +179,36 @@ function createApp({ db, repo, hub }) {
     const user = publicUser(row);
     hub.broadcastAll({ type: 'profile:update', user });
     res.json({ user });
+  }));
+
+  // Тег сервера в профиле: список доступных тегов (серверы, где пользователь состоит и у которых есть тег)
+  api.get('/me/tags', auth.requireAuth, ah(async (req, res) => {
+    res.json(await repo.listUserTagOptions(req.user.id));
+  }));
+
+  // Выбор тега сервера для показа рядом с именем и переключатель «показывать тег»
+  api.patch('/me/tag', auth.requireAuth, ah(async (req, res) => {
+    const body = req.body || {};
+    const patch = {};
+    if (body.enabled !== undefined) patch.enabled = !!body.enabled;
+    if (body.serverId !== undefined) {
+      if (body.serverId === null || body.serverId === 0 || body.serverId === '') {
+        patch.serverId = null;
+      } else {
+        const sid = toId(body.serverId);
+        const row = sid ? await repo.getServerRow(sid) : null;
+        if (!sid || !row || !row.tag) return fail(res, 400, 'validation', 'Этот тег недоступен: сервер не найден или у него нет тега.', 'serverId');
+        const role = await repo.serverRole(sid, req.user.id);
+        if (!role) return fail(res, 400, 'validation', 'Сначала вступите на этот сервер — тег появится в профиле после входа на сервер.', 'serverId');
+        patch.serverId = sid;
+      }
+    }
+    if (!Object.keys(patch).length) return fail(res, 400, 'validation', 'Нечего сохранять.');
+    const row = await repo.setUserTag(req.user.id, patch);
+    const user = publicUser(row);
+    hub.broadcastAll({ type: 'profile:update', user });
+    const tagOptions = await repo.listUserTagOptions(req.user.id);
+    res.json({ user, tagOptions });
   }));
 
   /* ---------- Люди ---------- */
@@ -674,7 +715,9 @@ function createApp({ db, repo, hub }) {
     if (title.length < 1 || title.length > MAX_TITLE) return fail(res, 400, 'validation', 'Название сервера: от 1 до ' + MAX_TITLE + ' символов.', 'title');
     const description = typeof b.description === 'string' ? b.description.trim() : '';
     if (description.length > MAX_DESCRIPTION) return fail(res, 400, 'validation', 'Описание сервера: не длиннее ' + MAX_DESCRIPTION + ' символов.', 'description');
-    const serverId = await repo.createServer(req.user.id, { title, description, color: pickColor(b.color) });
+    const tagNorm = normServerTag(b.tag);
+    if (!tagNorm.ok) return fail(res, 400, 'validation', 'Тег сервера: 1–8 символов — буквы, цифры или «_», без пробелов.', 'tag');
+    const serverId = await repo.createServer(req.user.id, { title, description, color: pickColor(b.color), tag: tagNorm.tag || null });
     const server = await repo.getServerPayload(serverId, req.user.id);
     hub.broadcastAll({ type: 'catalog:update' });
     res.status(201).json({ server });
@@ -729,6 +772,8 @@ function createApp({ db, repo, hub }) {
     hub.broadcastToUsers([req.user.id], { type: 'server:removed', serverId: id });
     await broadcastServerToMembers(id, 'server:update');
     hub.broadcastAll({ type: 'catalog:update' });
+    const fresh = await repo.getUserById(req.user.id);
+    if (fresh) hub.broadcastAll({ type: 'profile:update', user: publicUser(fresh) });
     res.json({ ok: true });
   }));
 
@@ -750,10 +795,23 @@ function createApp({ db, repo, hub }) {
       patch.description = description;
     }
     if (b.color !== undefined) patch.color = pickColor(b.color);
+    if (b.tag !== undefined) {
+      const tagNorm = normServerTag(b.tag);
+      if (!tagNorm.ok) return fail(res, 400, 'validation', 'Тег сервера: 1–8 символов — буквы, цифры или «_», без пробелов.', 'tag');
+      patch.tag = tagNorm.tag || null;
+    }
     if (!Object.keys(patch).length) return fail(res, 400, 'validation', 'Нечего сохранять.');
     await repo.updateServer(id, patch);
     await broadcastServerToMembers(id, 'server:update');
     hub.broadcastAll({ type: 'catalog:update' });
+    if (patch.tag !== undefined) {
+      // Участники, показывающие тег этого сервера, получают обновлённый профиль.
+      const holders = await repo.tagHolderIds(id);
+      for (const uid of holders) {
+        const fresh = await repo.getUserById(uid);
+        if (fresh) hub.broadcastAll({ type: 'profile:update', user: publicUser(fresh) });
+      }
+    }
     const server = await repo.getServerPayload(id, req.user.id);
     if (server && server.isMember) server.members = await repo.listServerMembers(id);
     res.json({ server });
@@ -915,6 +973,8 @@ function createApp({ db, repo, hub }) {
     await repo.removeServerMember(id, uid);
     hub.broadcastToUsers([uid], { type: 'server:removed', serverId: id });
     await broadcastServerToMembers(id, 'server:update');
+    const kickedFresh = await repo.getUserById(uid);
+    if (kickedFresh) hub.broadcastAll({ type: 'profile:update', user: publicUser(kickedFresh) });
     const server = await repo.getServerPayload(id, req.user.id);
     if (server && server.isMember) server.members = await repo.listServerMembers(id);
     res.json({ server });

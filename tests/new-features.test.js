@@ -367,4 +367,133 @@ test('Modern messenger: серверы, админ-панель и звонки'
 
     wsAzure.ws.close(); wsAnna.ws.close(); wsVika.ws.close();
   });
+
+  await t.test('тег сервера и тег рядом с именем в профиле', async () => {
+    // для проверки событий подключаем сокеты Анны, Бориса и Азура
+    const wsA = await connectWS(wsUrl, azure.cookie);
+    const wsAn = await connectWS(wsUrl, anna.cookie);
+    const wsBo = await connectWS(wsUrl, boris.cookie);
+    try {
+      assert.ok(await waitFor(() => wsA.inbox.some((m) => m.type === 'hello')));
+      assert.ok(await waitFor(() => wsAn.inbox.some((m) => m.type === 'hello')));
+      assert.ok(await waitFor(() => wsBo.inbox.some((m) => m.type === 'hello')));
+
+      // тег задаётся при создании сервера и нормализуется (регистр, решётка)
+      let r = await azure.call('POST', '/api/servers', { title: 'Тег-сервер', tag: '#azr' });
+      assert.equal(r.status, 201);
+      assert.equal(r.json.server.tag, 'AZR');
+      const svId = r.json.server.id;
+      const svChId = r.json.server.channels[0].id;
+      const invite = r.json.server.inviteCode;
+
+      // недопустимый тег отклоняется
+      r = await anna.call('POST', '/api/servers', { title: 'Плохой тег', tag: 'toolongtag123' });
+      assert.equal(r.status, 400);
+      r = await anna.call('POST', '/api/servers', { title: 'Плохой тег', tag: 'два слова' });
+      assert.equal(r.status, 400);
+      // кириллица и цифры допустимы
+      r = await anna.call('POST', '/api/servers', { title: 'Кириллица', tag: 'друзья_1' });
+      assert.equal(r.status, 201);
+      assert.equal(r.json.server.tag, 'ДРУЗЬЯ_1');
+      const annaSrvId = r.json.server.id;
+
+      // пока Анна не на сервере, тега Азура в её профиле нет
+      r = await anna.call('GET', '/api/me/tags');
+      assert.equal(r.status, 200);
+      assert.ok(!r.json.tags.some((x) => x.serverId === svId));
+      r = await anna.call('PATCH', '/api/me/tag', { serverId: svId });
+      assert.equal(r.status, 400, 'нельзя выбрать тег сервера, на который не вступил');
+
+      // после вступления тег появляется в настройках профиля
+      r = await anna.call('POST', '/api/servers/join', { code: invite });
+      assert.equal(r.status, 201);
+      r = await anna.call('GET', '/api/me/tags');
+      assert.equal(r.status, 200);
+      const opt = r.json.tags.find((x) => x.serverId === svId);
+      assert.ok(opt, 'тег сервера доступен после входа на сервер');
+      assert.equal(opt.tag, 'AZR');
+      assert.equal(opt.title, 'Тег-сервер');
+      assert.equal(r.json.selectedServerId, null);
+      assert.equal(r.json.enabled, true);
+
+      // выбор тега
+      r = await anna.call('PATCH', '/api/me/tag', { serverId: svId });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.user.tag, 'AZR');
+      assert.equal(r.json.tagOptions.selectedServerId, svId);
+      assert.ok(await waitFor(() => wsBo.inbox.some((m) => m.type === 'profile:update' && m.user.id === annaId && m.user.tag === 'AZR')), 'другие пользователи видят новый тег Анны');
+      r = await anna.call('GET', '/api/me');
+      assert.equal(r.json.user.tag, 'AZR');
+      assert.equal(r.json.user.tagServerId, svId);
+
+      // в сообщениях тег автора приходит вместе с отправителем
+      r = await anna.call('POST', '/api/servers/channels/' + svChId + '/messages', { text: 'С тегом!' });
+      assert.equal(r.status, 201);
+      assert.equal(r.json.message.sender.tag, 'AZR');
+      r = await azure.call('GET', '/api/servers/channels/' + svChId + '/messages');
+      assert.equal(r.json.messages[0].sender.tag, 'AZR');
+      // в списке участников сервера тег тоже виден
+      r = await azure.call('GET', '/api/servers/' + svId);
+      const annaMember = r.json.server.members.find((m) => m.id === annaId);
+      assert.equal(annaMember.tag, 'AZR');
+      // в списке людей
+      r = await boris.call('GET', '/api/users?q=anna');
+      assert.equal(r.json.users.find((u) => u.id === annaId).tag, 'AZR');
+
+      // выключение тега: рядом с именем ничего не показывается, выбор сохраняется
+      r = await anna.call('PATCH', '/api/me/tag', { enabled: false });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.user.tag, null);
+      assert.equal(r.json.tagOptions.enabled, false);
+      assert.equal(r.json.tagOptions.selectedServerId, svId);
+      assert.ok(await waitFor(() => wsBo.inbox.some((m) => m.type === 'profile:update' && m.user.id === annaId && m.user.tag === null)));
+      r = await anna.call('POST', '/api/servers/channels/' + svChId + '/messages', { text: 'Без тега' });
+      assert.equal(r.json.message.sender.tag, null, 'выключенный тег не показывается');
+      // включаем обратно
+      r = await anna.call('PATCH', '/api/me/tag', { enabled: true });
+      assert.equal(r.json.user.tag, 'AZR');
+
+      // изменение тега сервера владельцем: у участников обновляется профиль и тег
+      wsAn.inbox.length = 0;
+      r = await azure.call('PATCH', '/api/servers/' + svId, { tag: 'new_tag' });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.server.tag, 'NEW_TAG');
+      assert.ok(await waitFor(() => wsAn.inbox.some((m) => m.type === 'profile:update' && m.user.id === annaId && m.user.tag === 'NEW_TAG')), 'смена тега сервера обновляет тег у участников');
+      r = await anna.call('GET', '/api/me');
+      assert.equal(r.json.user.tag, 'NEW_TAG');
+      // обычный участник не может менять тег сервера
+      r = await boris.call('PATCH', '/api/servers/' + svId, { tag: 'hack' });
+      assert.equal(r.status, 403);
+
+      // пустой тег убирает тег у всех, кто его показывал
+      r = await azure.call('PATCH', '/api/servers/' + svId, { tag: '' });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.server.tag, null);
+      r = await anna.call('GET', '/api/me');
+      assert.equal(r.json.user.tag, null);
+      r = await anna.call('GET', '/api/me/tags');
+      assert.ok(!r.json.tags.some((x) => x.serverId === svId));
+
+      // возвращаем тег и проверяем выход с сервера: выбор тега сбрасывается
+      r = await azure.call('PATCH', '/api/servers/' + svId, { tag: 'AZR' });
+      assert.equal(r.status, 200);
+      r = await anna.call('GET', '/api/me');
+      assert.equal(r.json.user.tag, 'AZR');
+      r = await anna.call('POST', '/api/servers/' + svId + '/leave', {});
+      assert.equal(r.status, 200);
+      r = await anna.call('GET', '/api/me');
+      assert.equal(r.json.user.tag, null, 'после выхода с сервера тег больше не показывается');
+      r = await anna.call('GET', '/api/me/tags');
+      assert.ok(!r.json.tags.some((x) => x.serverId === svId));
+      assert.equal(r.json.selectedServerId, null);
+
+      // уборка: серверы Анны и Азура
+      r = await azure.call('DELETE', '/api/servers/' + svId);
+      assert.equal(r.status, 200);
+      r = await anna.call('DELETE', '/api/servers/' + annaSrvId);
+      assert.equal(r.status, 200);
+    } finally {
+      wsA.ws.close(); wsAn.ws.close(); wsBo.ws.close();
+    }
+  });
 });

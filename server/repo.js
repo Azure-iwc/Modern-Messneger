@@ -17,18 +17,26 @@ function colorForId(id) { return COLORS[id % COLORS.length]; }
 function createRepo(db) {
   let isOnline = () => false;
 
+  // SQL-фрагмент: отображаемый тег пользователя (из выбранного сервера, если показ включён и он всё ещё участник).
+  function tagSql(alias) {
+    return '(case when ' + alias + '.tag_enabled then (select s.tag from servers s join server_members sm on sm.server_id = s.id and sm.user_id = ' + alias + '.id where s.id = ' + alias + '.tag_server_id and s.tag is not null) else null end)';
+  }
+
   function toUser(row) {
     return {
       id: row.id, username: row.username, displayName: row.display_name, color: row.color,
       avatarUrl: avatarUrl(row.avatar_id), isAdmin: !!row.is_admin,
+      tag: row.user_tag || null,
+      tagServerId: row.tag_server_id ?? null,
+      tagEnabled: row.tag_enabled !== undefined ? !!row.tag_enabled : true,
       createdAt: iso(row.created_at), lastSeenAt: iso(row.last_seen_at)
     };
   }
 
   function toMessage(row) {
     return {
-      id: row.id, chatId: row.chat_id, senderId: row.sender_id, text: row.text, createdAt: iso(row.created_at),
-      sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id) }
+      id: row.id, chatId: row.chat_id ?? null, senderId: row.sender_id, text: row.text, createdAt: iso(row.created_at),
+      sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id), tag: row.sender_tag || null }
     };
   }
 
@@ -49,13 +57,13 @@ function createRepo(db) {
 
   async function findByUsername(usernameLc) {
     const r = await db.query(
-      'select id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, banned_at, password_hash, created_at, last_seen_at from users where username_lc = $1',
+      'select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, ' + tagSql('u') + ' as user_tag, u.password_hash, u.created_at, u.last_seen_at from users u where u.username_lc = $1',
       [usernameLc]);
     return r.rows[0] || null;
   }
 
   async function getUserById(id) {
-    const r = await db.query('select id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, banned_at, created_at, last_seen_at from users where id = $1', [id]);
+    const r = await db.query('select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, ' + tagSql('u') + ' as user_tag, u.created_at, u.last_seen_at from users u where u.id = $1', [id]);
     return r.rows[0] || null;
   }
 
@@ -77,17 +85,15 @@ function createRepo(db) {
     if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
     if (patch.avatarId !== undefined) { params.push(patch.avatarId); sets.push('avatar_id = $' + params.length); }
     if (!sets.length) return getUserById(userId);
-    const r = await db.query(
-      'update users set ' + sets.join(', ') + ' where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, created_at, last_seen_at',
-      params);
-    return r.rows[0] || null;
+    await db.query('update users set ' + sets.join(', ') + ' where id = $1', params);
+    return getUserById(userId);
   }
 
   async function listUsers(meId, search) {
     const needle = normUsername(search).replace(/\s+/g, ' ');
     const pattern = '%' + escapeLike(needle) + '%';
     const r = await db.query(
-      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.created_at, u.last_seen_at,
+      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, ` + tagSql('u') + ` as user_tag, u.created_at, u.last_seen_at,
               (select cm.chat_id::int from chat_members cm
                  join chats c on c.id = cm.chat_id and c.kind = 'direct'
                  join chat_members mine on mine.chat_id = cm.chat_id and mine.user_id = $1
@@ -145,7 +151,7 @@ function createRepo(db) {
     if (!chatIds.length) return [];
     const r = await exec.query(
       `select cm.chat_id::int as chat_id, cm.user_id::int as user_id, cm.last_read_message_id::int as last_read,
-              u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at
+              u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at, ` + tagSql('u') + ` as user_tag
          from chat_members cm join users u on u.id = cm.user_id
         where cm.chat_id = any($1::int[])
         order by cm.joined_at, u.id`, [chatIds]);
@@ -155,6 +161,7 @@ function createRepo(db) {
   function serializeChat(row, memberRows, myId) {
     const members = memberRows.map((m) => ({
       id: m.user_id, username: m.username, displayName: m.display_name, color: m.color, avatarUrl: avatarUrl(m.avatar_id), lastSeenAt: iso(m.last_seen_at),
+      tag: m.user_tag || null,
       lastReadMessageId: m.last_read, online: !!isOnline(m.user_id)
     }));
     const mine = members.find((m) => m.id === myId);
@@ -171,7 +178,7 @@ function createRepo(db) {
     const chat = {
       id: row.id, kind: row.kind, title, avatarColor, avatarUrl: avatarUrl(row.avatar_id),
       communityId: row.community_id ?? null, communityTitle: row.community_title ?? null,
-      peer: peer ? { id: peer.id, username: peer.username, displayName: peer.displayName, color: peer.color, avatarUrl: peer.avatarUrl, online: peer.online, lastSeenAt: peer.lastSeenAt } : null,
+      peer: peer ? { id: peer.id, username: peer.username, displayName: peer.displayName, color: peer.color, avatarUrl: peer.avatarUrl, online: peer.online, lastSeenAt: peer.lastSeenAt, tag: peer.tag } : null,
       unread: row.unread || 0,
       lastReadMessageId: mine ? mine.lastReadMessageId : 0,
       peerLastReadMessageId: row.kind === 'direct' && peer ? peer.lastReadMessageId : null,
@@ -180,7 +187,7 @@ function createRepo(db) {
       createdAt: iso(row.created_at)
     };
     if (row.kind === 'group') {
-      chat.members = members.map((m) => ({ id: m.id, username: m.username, displayName: m.displayName, color: m.color, avatarUrl: m.avatarUrl, online: m.online }));
+      chat.members = members.map((m) => ({ id: m.id, username: m.username, displayName: m.displayName, color: m.color, avatarUrl: m.avatarUrl, online: m.online, tag: m.tag }));
       chat.isOwner = row.created_by === myId || (row.community_owner_id != null && row.community_owner_id === myId);
     }
     return chat;
@@ -266,7 +273,7 @@ function createRepo(db) {
   /* ---------- Сообщения чатов ---------- */
   const MESSAGE_SELECT =
     `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.created_at,
-            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
        from messages m join users u on u.id = m.sender_id `;
 
   async function listMessages(chatId, opts) {
@@ -303,7 +310,7 @@ function createRepo(db) {
       await q.query(
         'update chat_members set last_read_message_id = greatest(last_read_message_id, $3) where chat_id = $1 and user_id = $2',
         [chatId, senderId, row.id]);
-      const u = await q.query('select display_name as sender_name, username as sender_username, color as sender_color, avatar_id::int as sender_avatar_id from users where id = $1', [senderId]);
+      const u = await q.query('select u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ' + tagSql('u') + ' as sender_tag from users u where u.id = $1', [senderId]);
       return toMessage(Object.assign({}, row, u.rows[0]));
     });
   }
@@ -408,7 +415,7 @@ function createRepo(db) {
 
   const CHANNEL_MESSAGE_SELECT =
     `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.created_at,
-            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
        from channel_messages m join users u on u.id = m.sender_id `;
 
   function toChannelMessage(row) {
@@ -439,7 +446,7 @@ function createRepo(db) {
       const row = ins.rows[0];
       // Автор автоматически прочитал всё до своего поста включительно; у остальных новый пост станет непрочитанным.
       await q.query('update channel_subscribers set last_read_message_id = greatest(last_read_message_id, $3) where channel_id = $1 and user_id = $2', [channelId, senderId, row.id]);
-      const u = await q.query('select display_name as sender_name, username as sender_username, color as sender_color, avatar_id::int as sender_avatar_id from users where id = $1', [senderId]);
+      const u = await q.query('select u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ' + tagSql('u') + ' as sender_tag from users u where u.id = $1', [senderId]);
       return toChannelMessage(Object.assign({}, row, u.rows[0]));
     });
   }
@@ -461,6 +468,7 @@ function createRepo(db) {
   function communityMemberRow(row) {
     return {
       id: row.user_id, username: row.username, displayName: row.display_name, color: row.color, avatarUrl: avatarUrl(row.avatar_id),
+      tag: row.user_tag || null,
       role: row.role, online: !!isOnline(row.user_id), lastSeenAt: iso(row.last_seen_at)
     };
   }
@@ -530,7 +538,7 @@ function createRepo(db) {
 
   async function listCommunityMembers(communityId) {
     const r = await db.query(
-      `select cm.user_id::int as user_id, cm.role, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at
+      `select cm.user_id::int as user_id, cm.role, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at, ` + tagSql('u') + ` as user_tag
          from community_members cm join users u on u.id = cm.user_id
         where cm.community_id = $1 order by (cm.role = 'owner') desc, (cm.role = 'admin') desc, cm.joined_at, u.id`, [communityId]);
     return r.rows.map(communityMemberRow);
@@ -600,6 +608,7 @@ function createRepo(db) {
   function serverMemberRow(row) {
     return {
       id: row.user_id, username: row.username, displayName: row.display_name, color: row.color, avatarUrl: avatarUrl(row.avatar_id),
+      tag: row.user_tag || null,
       role: row.role, online: !!isOnline(row.user_id), lastSeenAt: iso(row.last_seen_at)
     };
   }
@@ -616,7 +625,7 @@ function createRepo(db) {
 
   async function listServerMembers(serverId) {
     const r = await db.query(
-      `select sm.user_id::int as user_id, sm.role, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at
+      `select sm.user_id::int as user_id, sm.role, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at, ` + tagSql('u') + ` as user_tag
          from server_members sm join users u on u.id = sm.user_id
         where sm.server_id = $1
         order by (sm.role = 'owner') desc, (sm.role = 'admin') desc, sm.joined_at, u.id`, [serverId]);
@@ -624,7 +633,7 @@ function createRepo(db) {
   }
 
   const SERVER_SELECT = `
-    select s.id::int as id, s.title, s.description, s.color, s.invite_code, s.created_at,
+    select s.id::int as id, s.title, s.description, s.color, s.tag, s.invite_code, s.created_at,
            u.id::int as owner_id, u.username as owner_username, u.display_name as owner_name, u.color as owner_color, u.avatar_id::int as owner_avatar_id,
            mine.role as my_role,
            (select count(*)::int from server_members sm where sm.server_id = s.id) as members_count
@@ -655,7 +664,7 @@ function createRepo(db) {
     }));
     const myRole = row.my_role || null;
     return {
-      id: row.id, title: row.title, description: row.description || '', color: row.color, inviteCode: row.invite_code,
+      id: row.id, title: row.title, description: row.description || '', color: row.color, tag: row.tag || null, inviteCode: row.invite_code,
       owner: { id: row.owner_id, username: row.owner_username, displayName: row.owner_name, color: row.owner_color, avatarUrl: avatarUrl(row.owner_avatar_id) },
       myRole, isMember: !!myRole, isOwner: row.owner_id === viewerId,
       canManage: row.owner_id === viewerId || myRole === 'admin',
@@ -682,12 +691,12 @@ function createRepo(db) {
   }
 
   async function getServerRow(serverId) {
-    const r = await db.query('select id::int as id, title, description, color, owner_id::int as owner_id, invite_code, created_at from servers where id = $1', [serverId]);
+    const r = await db.query('select id::int as id, title, description, color, tag, owner_id::int as owner_id, invite_code, created_at from servers where id = $1', [serverId]);
     return r.rows[0] || null;
   }
 
   async function findServerByInvite(code) {
-    const r = await db.query('select id::int as id, title, description, color, owner_id::int as owner_id, invite_code, created_at from servers where invite_code = $1', [code]);
+    const r = await db.query('select id::int as id, title, description, color, tag, owner_id::int as owner_id, invite_code, created_at from servers where invite_code = $1', [code]);
     return r.rows[0] || null;
   }
 
@@ -698,7 +707,7 @@ function createRepo(db) {
     return r.rows[0] || null;
   }
 
-  async function createServer(ownerId, { title, description, color }) {
+  async function createServer(ownerId, { title, description, color, tag }) {
     return db.tx(async (q) => {
       let code = null;
       for (let i = 0; i < 6 && !code; i++) {
@@ -708,8 +717,8 @@ function createRepo(db) {
       }
       if (!code) code = crypto.randomBytes(10).toString('hex');
       const ins = await q.query(
-        'insert into servers (title, description, color, owner_id, invite_code) values ($1, $2, $3, $4, $5) returning id::int as id',
-        [title, description || '', color, ownerId, code]);
+        'insert into servers (title, description, color, owner_id, invite_code, tag) values ($1, $2, $3, $4, $5, $6) returning id::int as id',
+        [title, description || '', color, ownerId, code, tag || null]);
       const id = ins.rows[0].id;
       await q.query("insert into server_members (server_id, user_id, role) values ($1, $2, 'owner')", [id, ownerId]);
       await q.query("insert into server_channels (server_id, title, description, position) values ($1, $2, $3, 0)", [id, 'общий', 'Основной канал сервера']);
@@ -723,6 +732,7 @@ function createRepo(db) {
     if (patch.title !== undefined) { params.push(patch.title); sets.push('title = $' + params.length); }
     if (patch.description !== undefined) { params.push(patch.description); sets.push('description = $' + params.length); }
     if (patch.color !== undefined) { params.push(patch.color); sets.push('color = $' + params.length); }
+    if (patch.tag !== undefined) { params.push(patch.tag || null); sets.push('tag = $' + params.length); }
     if (!sets.length) return;
     await db.query('update servers set ' + sets.join(', ') + ' where id = $1', params);
   }
@@ -734,6 +744,10 @@ function createRepo(db) {
 
   async function removeServerMember(serverId, userId) {
     const del = await db.query("delete from server_members where server_id = $1 and user_id = $2 and role <> 'owner' returning user_id", [serverId, userId]);
+    if (del.rows.length) {
+      // Участник больше не на сервере — его тег этого сервера снимается.
+      await db.query('update users set tag_server_id = null where id = $1 and tag_server_id = $2', [userId, serverId]);
+    }
     return del.rows.length > 0;
   }
 
@@ -773,7 +787,7 @@ function createRepo(db) {
 
   const SERVER_MESSAGE_SELECT =
     `select m.id::int as id, m.channel_id::int as channel_id, m.sender_id::int as sender_id, m.text, m.created_at,
-            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
        from server_messages m join users u on u.id = m.sender_id `;
 
   function toServerMessage(row) {
@@ -806,7 +820,7 @@ function createRepo(db) {
         `insert into server_reads (channel_id, user_id, last_read_message_id) values ($1, $2, $3)
          on conflict (channel_id, user_id) do update set last_read_message_id = greatest(server_reads.last_read_message_id, excluded.last_read_message_id)`,
         [channelId, senderId, row.id]);
-      const u = await q.query('select display_name as sender_name, username as sender_username, color as sender_color, avatar_id::int as sender_avatar_id from users where id = $1', [senderId]);
+      const u = await q.query('select u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ' + tagSql('u') + ' as sender_tag from users u where u.id = $1', [senderId]);
       return toServerMessage(Object.assign({}, row, u.rows[0]));
     });
   }
@@ -825,6 +839,35 @@ function createRepo(db) {
         [channelId, userId, next]);
       return next;
     });
+  }
+
+  /* ---------- Тег сервера в профиле ---------- */
+  async function listUserTagOptions(userId) {
+    const r = await db.query(
+      `select s.id::int as id, s.title, s.tag, s.color
+         from server_members sm join servers s on s.id = sm.server_id
+        where sm.user_id = $1 and s.tag is not null
+        order by sm.joined_at, s.id`, [userId]);
+    const u = await db.query('select tag_server_id::int as tag_server_id, tag_enabled from users where id = $1', [userId]);
+    const row = u.rows[0] || {};
+    const tags = r.rows.map((x) => ({ serverId: x.id, title: x.title, tag: x.tag, color: x.color }));
+    const selectedServerId = tags.some((t) => t.serverId === row.tag_server_id) ? row.tag_server_id : null;
+    return { tags, selectedServerId, enabled: row.tag_enabled !== undefined ? !!row.tag_enabled : true };
+  }
+
+  async function setUserTag(userId, patch) {
+    const sets = [];
+    const params = [userId];
+    if (patch.serverId !== undefined) { params.push(patch.serverId); sets.push('tag_server_id = $' + params.length); }
+    if (patch.enabled !== undefined) { params.push(!!patch.enabled); sets.push('tag_enabled = $' + params.length); }
+    if (!sets.length) return getUserById(userId);
+    await db.query('update users set ' + sets.join(', ') + ' where id = $1', params);
+    return getUserById(userId);
+  }
+
+  async function tagHolderIds(serverId) {
+    const r = await db.query('select id::int as id from users where tag_server_id = $1', [serverId]);
+    return r.rows.map((x) => x.id);
   }
 
   /* ---------- Админ-панель ---------- */
@@ -853,7 +896,7 @@ function createRepo(db) {
       where = ' where (u.username_lc like $1 or lower(u.display_name) like $1)';
     }
     const r = await db.query(
-      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.created_at, u.last_seen_at,
+      `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, ` + tagSql('u') + ` as user_tag, u.created_at, u.last_seen_at,
               (select count(*)::int from messages m where m.sender_id = u.id) as messages_count
          from users u${where}
         order by (u.username_lc = 'azure') desc, u.is_admin desc, u.id asc
@@ -870,9 +913,9 @@ function createRepo(db) {
     if (patch.isAdmin !== undefined) { params.push(!!patch.isAdmin); sets.push('is_admin = $' + params.length); }
     if (patch.banned !== undefined) { sets.push('banned_at = ' + (patch.banned ? 'now()' : 'null')); }
     if (!sets.length) return null;
-    const r = await db.query('update users set ' + sets.join(', ') + ' where id = $1 returning id::int as id, username, display_name, color, avatar_id::int as avatar_id, is_admin, banned_at, created_at, last_seen_at', params);
-    if (!r.rows.length) return null;
-    const row = r.rows[0];
+    await db.query('update users set ' + sets.join(', ') + ' where id = $1', params);
+    const row = await getUserById(userId);
+    if (!row) return null;
     return Object.assign(toUser(row), { banned: !!row.banned_at, bannedAt: row.banned_at ? iso(row.banned_at) : null });
   }
 
@@ -943,6 +986,7 @@ function createRepo(db) {
     serverRole, serverMemberIds, listServerMembers, listServers, getServerPayload, getServerRow, findServerByInvite, getServerChannelRow,
     createServer, updateServer, joinServer, removeServerMember, setServerMemberRole, createServerChannel, updateServerChannel, countServerChannels, deleteServerChannel,
     listServerMessages, insertServerMessage, markServerChannelRead,
+    listUserTagOptions, setUserTag, tagHolderIds,
     adminStats, adminListUsers, adminSetUserFlags, adminListContent,
     searchAll
   };
