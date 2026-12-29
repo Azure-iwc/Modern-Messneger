@@ -226,7 +226,12 @@
     const body = String(text || '').slice(0, 400);
     try {
       if (window.MMDesktop && typeof window.MMDesktop.notify === 'function') { window.MMDesktop.notify(t, body, Number(o.chatId) || 0); return; }
-      if (window.AndroidShell && typeof window.AndroidShell.notify === 'function') { window.AndroidShell.notify(t, body, Number(o.chatId) || 0); return; }
+      if (window.AndroidShell && typeof window.AndroidShell.notify === 'function') {
+        const cid = Number(o.chatId) || 0, tag = String(o.tag || '');
+        if (tag && typeof window.AndroidShell.notifyTagged === 'function') window.AndroidShell.notifyTagged(t, body, cid, tag);
+        else window.AndroidShell.notify(t, body, cid);
+        return;
+      }
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const n = new Notification(t, { body, icon: 'favicon.svg', tag: o.tag || undefined });
         n.onclick = () => { try { window.focus(); n.close(); } catch (e) { /* окно недоступно */ } if (o.chatId) window.__mmOpenChatFromNative(o.chatId); };
@@ -256,6 +261,41 @@
     if (data.chats && data.chats.has(id)) { go(); return; }
     refreshChats().then(go).catch(() => {});
   };
+
+  /* ================= FCM-уведомления (Android) ================= */
+  // Токен устройства регистрируется на сервере; сервер присылает push, когда приложение в фоне/закрыто.
+  const pushState = { token: '', tokenUser: null, initedUser: null };
+  async function registerAndroidPushToken(token) {
+    if (!token || !data.user) return;
+    const t = String(token).slice(0, 4096);
+    if (pushState.token === t && pushState.tokenUser === data.user.id) return;
+    try {
+      const res = await api('POST', '/api/push/token', { token: t, platform: 'android' });
+      if (res && res.ok) { pushState.token = t; pushState.tokenUser = data.user.id; }
+    } catch (e) { /* повторим при следующем запуске или входе */ }
+  }
+  async function initAndroidPush() {
+    if (!window.AndroidShell || !data.user) return;
+    if (pushState.initedUser === data.user.id) return;
+    pushState.initedUser = data.user.id;
+    try {
+      const saved = typeof window.AndroidShell.getPushToken === 'function' ? String(window.AndroidShell.getPushToken() || '') : '';
+      if (saved) registerAndroidPushToken(saved);
+    } catch (e) { /* мост недоступен */ }
+    try {
+      const cfg = await api('GET', '/api/push/config');
+      if (cfg && cfg.enabled && cfg.config && typeof window.AndroidShell.initPush === 'function') {
+        window.AndroidShell.initPush(JSON.stringify(cfg.config));
+      }
+    } catch (e) { /* FCM не настроен на сервере */ }
+  }
+  window.__mmOnPushToken = function (token) { registerAndroidPushToken(String(token || '')).catch(() => {}); };
+  function unregisterAndroidPush() {
+    const t = pushState.token;
+    pushState.token = ''; pushState.tokenUser = null; pushState.initedUser = null;
+    if (!t || !window.AndroidShell) return;
+    try { api('DELETE', '/api/push/token', { token: t }).catch(() => {}); } catch (e) { /* выходим в любом случае */ }
+  }
 
   /* ================= WebSocket ================= */
   let ws = null;
@@ -568,6 +608,7 @@
     applyPrefs();
     ui.peopleQ = ''; ui.search = ''; ui.channelsQ = ''; ui.communitiesQ = ''; ui.serversQ = '';
     connectWS();
+    initAndroidPush().catch(() => {});
     // Открытие чата по нажатию на системное уведомление (Android / ПК), если приложение запущено с ним.
     if (window.__mmPendingChatId) {
       const pendingId = window.__mmPendingChatId; window.__mmPendingChatId = 0;
@@ -623,6 +664,7 @@
     showAuth(); setAuthMessage($('#loginForm'), 'Сессия истекла — войдите снова.');
   }
   async function logout() {
+    unregisterAndroidPush();
     try { await api('POST', '/api/logout'); } catch (e) { /* выходим в любом случае */ }
     setAuthToken(null);
     showAuth();

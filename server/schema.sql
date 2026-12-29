@@ -176,3 +176,12 @@ alter table users add column if not exists hidden_from_people boolean not null d
 alter table messages add column if not exists attachment text;
 alter table channel_messages add column if not exists attachment text;
 alter table server_messages add column if not exists attachment text;
+
+-- FCM-токены устройств для push-уведомлений (Android). Сам токен — идентификатор доставки, не секрет пользователя.
+create table if not exists push_tokens (
+  token text primary key,
+  user_id bigint not null references users(id) on delete cascade,
+  platform text not null default 'android',
+  updated_at timestamptz not null default now()
+);
+create index if not exists push_tokens_user_idx on push_tokens(user_id);

@@ -989,8 +989,31 @@ function createRepo(db) {
     return { messages, users: users.slice(0, 10), chats, channels, communities, channelMessages };
   }
 
+  /* ---------- FCM-токены устройств ---------- */
+  async function savePushToken(userId, token, platform) {
+    await db.query(
+      `insert into push_tokens (token, user_id, platform, updated_at) values ($1, $2, $3, now())
+       on conflict (token) do update set user_id = excluded.user_id, platform = excluded.platform, updated_at = now()`,
+      [token, userId, platform || 'android']);
+  }
+  async function deletePushToken(userId, token) {
+    if (!token) return;
+    await db.query('delete from push_tokens where token = $1 and user_id = $2', [token, userId]);
+  }
+  async function deletePushTokens(tokens) {
+    const list = (tokens || []).filter((t) => typeof t === 'string' && t);
+    for (const t of list) await db.query('delete from push_tokens where token = $1', [t]);
+  }
+  async function pushTokensForUsers(userIds) {
+    const ids = (userIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return [];
+    const r = await db.query('select token from push_tokens where user_id = any($1::int[])', [ids]);
+    return r.rows.map((row) => row.token);
+  }
+
   return {
     setPresence(fn) { isOnline = fn; },
+    savePushToken, deletePushToken, deletePushTokens, pushTokensForUsers,
     toUser, toMessage,
     createUser, findByUsername, getUserById, existingUserIds, countUsers, updateProfile, listUsers,
     createAvatar, getAvatar, deleteAvatarIfUnused, cleanupOrphanAvatars,

@@ -6,6 +6,7 @@ const path = require('node:path');
 const express = require('express');
 const auth = require('./auth');
 const { COLORS, ADMIN_LOGINS } = require('./repo');
+const { createFcm } = require('./fcm');
 
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const MAX_MESSAGE = 4000;
@@ -106,11 +107,13 @@ function makeLimiter({ windowMs, max }) {
   };
 }
 
-function createApp({ db, repo, hub }) {
+function createApp({ db, repo, hub, fcm }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  // Push-уведомления через FCM: выключены, пока не заданы FIREBASE_ANDROID_CONFIG и FIREBASE_SERVICE_ACCOUNT.
+  const push = fcm || createFcm();
   const publicDir = path.join(__dirname, '..', 'public');
   const api = express.Router();
   const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -144,6 +147,56 @@ function createApp({ db, repo, hub }) {
 
   api.use(express.json({ limit: '32kb' }));
   api.use(auth.attachUser(db));
+
+  /* ---------- Push-уведомления (FCM) ---------- */
+  function pushPreview(message) {
+    const a = message && message.attachment;
+    const t = String((message && message.text) || '').replace(/\s+/g, ' ').trim();
+    let att = '';
+    if (a) att = a.kind === 'image' ? 'Фото' : a.kind === 'video' ? 'Видео' : a.kind === 'sticker' ? 'Стикер' : 'Файл: ' + (a.name || '');
+    const body = t && att ? t + ' · ' + att : (t || att || 'Новое сообщение');
+    return body.length > 180 ? body.slice(0, 179) + '…' : body;
+  }
+  // Рассылает push получателям, у которых есть FCM-токен. Ничего не хранит на сервере.
+  async function deliverPush(userIds, payload) {
+    if (!push.enabled) return;
+    try {
+      const senderId = Number(payload.senderId) || 0;
+      const recipients = Array.from(new Set((userIds || []).map(Number).filter((u) => Number.isInteger(u) && u > 0 && u !== senderId)));
+      if (!recipients.length) return;
+      const tokens = await repo.pushTokensForUsers(recipients);
+      if (!tokens.length) return;
+      const invalid = await push.sendToTokens(tokens, {
+        kind: payload.kind,
+        chatId: String(payload.chatId || 0),
+        tag: payload.tag || '',
+        title: String(payload.title || 'Modern messenger').slice(0, 120),
+        body: String(payload.body || '').slice(0, 400)
+      });
+      if (invalid.length) await repo.deletePushTokens(invalid);
+    } catch (err) {
+      console.error('[push] ошибка отправки:', (err && err.message) || err);
+    }
+  }
+
+  // Конфигурация FCM для Android-приложения (не секрет: те же данные лежат в google-services.json APK).
+  api.get('/push/config', (req, res) => {
+    const on = !!(push.enabled && push.androidConfig);
+    res.json({ enabled: on, config: on ? push.androidConfig : null });
+  });
+  api.post('/push/token', auth.requireAuth, ah(async (req, res) => {
+    const body = req.body || {};
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    if (token.length < 20 || token.length > 4096) return fail(res, 400, 'validation', 'Некорректный токен устройства.', 'token');
+    await repo.savePushToken(req.user.id, token, 'android');
+    res.json({ ok: true });
+  }));
+  api.delete('/push/token', auth.requireAuth, ah(async (req, res) => {
+    const body = req.body || {};
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    if (token) await repo.deletePushToken(req.user.id, token);
+    res.json({ ok: true });
+  }));
 
   /* ---------- Аккаунт ---------- */
   api.post('/register', authLimiter, ah(async (req, res) => {
@@ -345,6 +398,10 @@ function createApp({ db, repo, hub }) {
       const chat = await repo.chatPayloadFor(chatId, uid);
       hub.broadcastToUsers([uid], { type: 'message:new', chatId, message, chat });
     }
+    void deliverPush(ids, {
+      kind: 'chat', chatId, tag: 'chat-' + chatId,
+      title: req.user.display_name || ('#' + req.user.username), body: pushPreview(message), senderId: req.user.id
+    });
     const chat = await repo.chatPayloadFor(chatId, req.user.id);
     res.status(201).json({ message, chat });
   }));
@@ -513,6 +570,10 @@ function createApp({ db, repo, hub }) {
       const channel = await repo.getChannelPayload(id, uid);
       if (channel) hub.broadcastToUsers([uid], { type: 'channel:message', channelId: id, message, channel });
     }
+    void deliverPush(subs, {
+      kind: 'channel', chatId: 0, tag: 'channel-' + id,
+      title: row.title || 'Канал', body: pushPreview(message), senderId: req.user.id
+    });
     const channel = await repo.getChannelPayload(id, req.user.id);
     res.status(201).json({ message, channel });
   }));
@@ -961,6 +1022,10 @@ function createApp({ db, repo, hub }) {
       const server = await repo.getServerPayload(ch.server_id, uid);
       if (server) hub.broadcastToUsers([uid], { type: 'server:message', serverId: ch.server_id, channelId: ch.id, message, server });
     }
+    void deliverPush(ids, {
+      kind: 'server', chatId: 0, tag: 'server-' + ch.id,
+      title: (ch.title ? '#' + ch.title : 'Сервер'), body: pushPreview(message), senderId: req.user.id
+    });
     res.status(201).json({ message });
   }));
 
