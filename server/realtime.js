@@ -179,6 +179,34 @@ function createHub({ server, db, repo }) {
     broadcastToUsers([to], { type: 'p2p', from: userId, data });
   }
 
+  /* ---------- Запасная передача небольших файлов транзитом через WebSocket ---------- */
+  // Используется, только если прямое P2P-соединение между устройствами не установилось.
+  // Сервер ничего не хранит: куски сразу пересылаются получателю (лимит — 4 МБ на файл у клиента).
+  const relaySeen = new WeakMap();
+  function handleRelayMessage(ws, msg) {
+    const userId = ws.user.id;
+    const to = Number(msg.to);
+    if (!Number.isInteger(to) || to <= 0 || to === userId) return;
+    if (!isOnline(to)) return;
+    const data = msg.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    const blobId = typeof data.blobId === 'string' && /^[a-f0-9]{16,64}$/i.test(data.blobId) ? data.blobId : '';
+    const tid = typeof data.tid === 'string' ? data.tid : '';
+    if (!blobId || !tid || tid.length > 32) return;
+    if (typeof data.chunk !== 'string' && data.done !== true) return;
+    if (typeof data.chunk === 'string' && data.chunk.length > 60000) return;
+    let str;
+    try { str = JSON.stringify(data); } catch (_) { return; }
+    if (str.length > 60 * 1024) return;
+    const now = Date.now();
+    let seen = relaySeen.get(ws);
+    if (!seen || seen.resetAt <= now) { seen = { bytes: 0, count: 0, resetAt: now + 10000 }; relaySeen.set(ws, seen); }
+    // Не больше 8 МБ и 3000 сообщений за 10 секунд с одного соединения.
+    if (++seen.count > 3000 || seen.bytes + str.length > 8 * 1024 * 1024) return;
+    seen.bytes += str.length;
+    broadcastToUsers([to], { type: 'relay', from: userId, data });
+  }
+
   wss.on('connection', (ws) => {
     const userId = ws.user.id;
     let set = conns.get(userId);
@@ -208,6 +236,8 @@ function createHub({ server, db, repo }) {
       }
 
       if (msg.type === 'p2p') { handleP2PMessage(ws, msg); return; }
+
+      if (msg.type === 'relay') { handleRelayMessage(ws, msg); return; }
 
       if (msg.type === 'typing') {
         const chatId = Number(msg.chatId);

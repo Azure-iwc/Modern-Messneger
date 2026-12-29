@@ -730,6 +730,10 @@
         handleP2P(msg.from, msg.data).catch(() => {});
         break;
       }
+      case 'relay': {
+        handleRelay(msg.from, msg.data);
+        break;
+      }
       case 'chat:new': {
         rememberChatUsers(msg.chat); data.chats.set(msg.chat.id, msg.chat);
         if (ui.screen === 'start') renderStart();
@@ -3192,7 +3196,7 @@
   let callTimerInt = null;
   let rtc = null;
   let pendingCallSignals = [];
-  const RTC_CONFIG = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }] };
+  const RTC_CONFIG = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478', 'stun:stun.sipnet.ru:3478', 'stun:stun.linphone.org:3478', 'stun:stun.nextcloud.com:443'] }] };
 
   function callTypeName(type) { return type === 'video' ? 'Видеозвонок' : type === 'text' ? 'Текстовый звонок' : type === 'audio' ? 'Аудиозвонок' : 'Звонок'; }
   function callKindLabel(type, incoming) {
@@ -3448,6 +3452,12 @@
   const p2pSessions = new Map(); // tid -> активная сессия передачи
   const p2pWants = new Map(); // blobId -> { meta, senderId, timer } — какие файлы мы ждём
   const P2P_MSG_MAX = 60 * 1024;
+  // Запасной путь для небольших файлов (стикеры, фото, скриншоты), если прямое P2P-соединение
+  // не установилось (разные сети, NAT оператора): файл передаётся кусками через WebSocket-сервер
+  // транзитом — сервер ничего не хранит и не пишет на диск.
+  const RELAY_MAX = 4 * 1024 * 1024; // 4 МБ
+  const RELAY_CHUNK = 32 * 1024; // байт в одном куске (base64 ≈ 43 КБ)
+  const RELAY_WAIT_MS = 6000; // сколько ждём прямое P2P, прежде чем попросить передачу через сервер
 
   function fmtBytes(n) {
     n = Number(n) || 0;
@@ -3631,6 +3641,30 @@
     // его может отдать другое устройство отправителя, как только оно появится в сети.
     if (w.tries === 3) failBlobNodes(w.meta.id, 'Файл пока недоступен: отправитель не в сети или файла нет на его устройстве');
   }
+  function bytesToB64(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64ToBytes(b64) {
+    const bin = atob(b64); const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+  function requestRelay(w) {
+    if (!w || !p2pWants.has(w.meta.id) || w.relay) return;
+    if (!ui.wsReady || !data.online.has(w.senderId)) return;
+    sendWS({ type: 'p2p', to: w.senderId, data: { kind: 'relay-request', blobId: w.meta.id } });
+  }
+  function scheduleRelayRetry(w, ms) {
+    clearTimeout(w.relayTimer);
+    w.relayTimer = setTimeout(() => {
+      w.relayTimer = null;
+      if (!p2pWants.has(w.meta.id) || blobUrls.has(w.meta.id)) return;
+      requestRelay(w);
+      scheduleRelayRetry(w, 10000);
+    }, ms);
+  }
   function requestBlob(meta, senderId) {
     const id = meta.id;
     if (blobUrls.has(id)) { paintBlobNodes(id); return; }
@@ -3639,16 +3673,21 @@
       w.senderId = senderId; w.meta = Object.assign({}, meta);
       if (Date.now() - (w.lastWantAt || 0) > 1500) sendWant(w);
       if (!w.timer) scheduleWantRetry(w, 15000);
+      if (!w.relayTimer && !w.relay) scheduleRelayRetry(w, RELAY_WAIT_MS);
       return;
     }
-    w = { meta: Object.assign({}, meta), senderId, timer: null, tries: 0, lastWantAt: 0 };
+    w = { meta: Object.assign({}, meta), senderId, timer: null, relayTimer: null, relay: null, tries: 0, lastWantAt: 0 };
     p2pWants.set(id, w);
     sendWant(w);
     scheduleWantRetry(w, 15000);
+    scheduleRelayRetry(w, RELAY_WAIT_MS);
   }
-  function finishWant(id) { const w = p2pWants.get(id); if (w) { clearTimeout(w.timer); p2pWants.delete(id); } }
+  function finishWant(id) {
+    const w = p2pWants.get(id);
+    if (w) { clearTimeout(w.timer); clearTimeout(w.relayTimer); if (w.relay && w.relay.timer) clearTimeout(w.relay.timer); p2pWants.delete(id); }
+  }
   function retryWantsFor(userId) {
-    p2pWants.forEach((w) => { if (w.senderId === userId && ui.wsReady) { clearTimeout(w.timer); sendWS({ type: 'p2p', to: userId, data: { kind: 'want', blobId: w.meta.id } }); scheduleWantRetry(w, 15000); } });
+    p2pWants.forEach((w) => { if (w.senderId === userId && ui.wsReady) { clearTimeout(w.timer); sendWS({ type: 'p2p', to: userId, data: { kind: 'want', blobId: w.meta.id } }); scheduleWantRetry(w, 15000); if (!w.relay && !w.relayTimer) scheduleRelayRetry(w, RELAY_WAIT_MS); } });
   }
   function retryAllWants() { p2pWants.forEach((w) => { if (ui.wsReady) { clearTimeout(w.timer); sendWS({ type: 'p2p', to: w.senderId, data: { kind: 'want', blobId: w.meta.id } }); scheduleWantRetry(w, 15000); } }); }
   function waitIceGathering(pc, ms) {
@@ -3708,9 +3747,21 @@
       pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed' || pc.connectionState === 'closed') closeP2P(ses); };
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await waitIceGathering(pc, 2000);
+      await waitIceGathering(pc, 3500);
       sendWS({ type: 'p2p', to: requesterId, data: { kind: 'offer', tid, blobId, sdp: pc.localDescription.sdp } });
     } catch (e) { closeP2P(ses); }
+  }
+  async function storeReceivedBlob(id, blob, meta) {
+    try {
+      await blobStore.put(id, blob, meta);
+    } catch (e) {
+      failBlobNodes(id, 'Не удалось сохранить файл локально');
+      return;
+    }
+    const old = blobUrls.get(id);
+    if (old) { try { URL.revokeObjectURL(old); } catch (e) { /* нет */ } }
+    blobUrls.set(id, URL.createObjectURL(blob));
+    paintBlobNodes(id);
   }
   async function finishReceive(ses) {
     const w = p2pWants.get(ses.blobId);
@@ -3718,16 +3769,65 @@
     const blob = new Blob(ses.chunks, { type: meta.mime || (ses.begin && ses.begin.mime) || 'application/octet-stream' });
     closeP2P(ses);
     finishWant(ses.blobId);
-    try {
-      await blobStore.put(ses.blobId, blob, meta);
-    } catch (e) {
-      failBlobNodes(ses.blobId, 'Не удалось сохранить файл локально');
-      return;
+    await storeReceivedBlob(ses.blobId, blob, meta);
+  }
+  async function finishRelayReceive(w, r) {
+    const id = w.meta.id;
+    const meta = Object.assign({}, w.meta, { mime: r.mime || w.meta.mime || 'application/octet-stream', name: r.name || w.meta.name || 'файл' });
+    const blob = new Blob(r.chunks, { type: meta.mime });
+    p2pSessions.forEach((s) => { if (s.blobId === id) closeP2P(s); });
+    finishWant(id);
+    await storeReceivedBlob(id, blob, meta);
+  }
+  function handleRelay(from, d) {
+    if (!d || typeof d !== 'object') return;
+    const blobId = String(d.blobId || '');
+    const w = p2pWants.get(blobId);
+    if (!w || blobUrls.has(blobId)) return;
+    if ((Number(from) || 0) !== w.senderId) return;
+    const tid = String(d.tid || '');
+    if (!tid) return;
+    let r = w.relay;
+    if (!r) {
+      r = w.relay = { tid, chunks: [], got: 0, total: Math.max(0, Number(d.total) || 0), mime: String(d.mime || ''), name: String(d.name || ''), timer: null };
+      clearTimeout(w.relayTimer); w.relayTimer = null;
+      // Незавершённый поток забываем, чтобы можно было запросить файл заново.
+      r.timer = setTimeout(() => { if (w.relay === r) w.relay = null; }, 30000);
     }
-    const old = blobUrls.get(ses.blobId);
-    if (old) { try { URL.revokeObjectURL(old); } catch (e) { /* нет */ } }
-    blobUrls.set(ses.blobId, URL.createObjectURL(blob));
-    paintBlobNodes(ses.blobId);
+    if (r.tid !== tid) return;
+    if (typeof d.chunk === 'string' && d.chunk) {
+      try { const part = b64ToBytes(d.chunk); r.chunks.push(part); r.got += part.byteLength; } catch (e) { return; }
+    }
+    if (d.done) {
+      if (r.timer) clearTimeout(r.timer);
+      const need = r.total || r.got;
+      if (r.got !== need) { if (w.relay === r) w.relay = null; scheduleRelayRetry(w, 3000); return; }
+      finishRelayReceive(w, r).catch(() => {});
+    }
+  }
+  async function relayServe(requesterId, blobId) {
+    if (!/^[a-f0-9]{16,64}$/i.test(blobId)) return;
+    let rec = null;
+    try { rec = await blobStore.get(blobId); } catch (e) { rec = null; }
+    if (!rec || !rec.blob) return;
+    const blob = rec.blob;
+    if (!blob.size || blob.size > RELAY_MAX) return; // большие файлы передаются только напрямую
+    let bytes;
+    try { bytes = new Uint8Array(await blob.arrayBuffer()); } catch (e) { return; }
+    const meta = rec.meta || {};
+    const tid = newTid();
+    const total = bytes.byteLength;
+    const count = Math.max(1, Math.ceil(total / RELAY_CHUNK));
+    for (let i = 0; i < count; i++) {
+      const part = bytes.subarray(i * RELAY_CHUNK, Math.min(total, (i + 1) * RELAY_CHUNK));
+      const sent = sendWS({
+        type: 'relay', to: requesterId,
+        data: { blobId, tid, seq: i, total, mime: meta.mime || blob.type || 'application/octet-stream', name: meta.name || '', chunk: bytesToB64(part), done: i === count - 1 }
+      });
+      if (!sent) return;
+      let guard = 0;
+      while (ws && ws.readyState === 1 && ws.bufferedAmount > 512 * 1024 && guard++ < 80) await new Promise((res) => setTimeout(res, 40));
+    }
   }
   async function acceptP2POffer(from, d) {
     const blobId = String(d.blobId || ''), tid = String(d.tid || '');
@@ -3759,7 +3859,7 @@
       await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await waitIceGathering(pc, 2000);
+      await waitIceGathering(pc, 3500);
       sendWS({ type: 'p2p', to: from, data: { kind: 'answer', tid, blobId, sdp: pc.localDescription.sdp } });
     } catch (e) { closeP2P(ses); }
   }
@@ -3781,6 +3881,11 @@
       // того же аккаунта (например, ПК-приложение, с которого файл отправлен).
       if (!rec || !rec.blob) return;
       await serveBlob(senderId, blobId, rec.blob);
+      return;
+    }
+    if (d.kind === 'relay-request') {
+      // Получатель не смог соединиться напрямую — отдаём небольшой файл кусками через сервер.
+      await relayServe(senderId, String(d.blobId || ''));
       return;
     }
     if (d.kind === 'unavailable') {
