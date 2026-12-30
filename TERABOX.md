@@ -16,10 +16,11 @@
 2. Откройте инструменты разработчика: **F12** (или Ctrl+Shift+I).
 3. **`ndus`** — вкладка **Application (Приложение) → Storage → Cookies → https://www.terabox.com** (или
    `www.1024terabox.com`). Найдите cookie с именем `ndus` и скопируйте её значение.
-4. **`jsToken`** — вкладка **Network (Сеть)**, обновите страницу (F5), найдите запрос `api/home/info` или
-   `api/list`. В параметрах запроса (Query String Parameters / Payload) скопируйте значение `jsToken`.
-   `app_id` там же — обычно `250528`.
-5. При желании можно скопировать cookie `browserid` (переменная `TERABOX_BROWSER_ID`) и параметр `bdstoken`.
+4. `jsToken` копировать не обязательно: сервер сам берёт его со страницы TeraBox (`/main`) по куки `ndus`
+   и автоматически обновляет при ошибке «need verify». Если всё же хотите задать статический токен,
+   его можно найти во вкладке **Network (Сеть)** в запросе `api/list` — переменная `TERABOX_JSTOKEN`
+   (необязательна; сервер обновит его сам).
+5. При желании можно скопировать cookie `browserid` (переменная `TERABOX_BROWSER_ID`).
 
 ## Переменные окружения на Render
 
@@ -28,10 +29,10 @@ Render → сервис `modern-messneger` → **Environment** → Add Environme
 | Переменная | Значение | Обязательно |
 |---|---|---|
 | `TERABOX_NDUS` | значение cookie `ndus` | да |
-| `TERABOX_JSTOKEN` | значение `jsToken` | да |
+| `TERABOX_BROWSER_ID` | значение cookie `browserid` | нет (рекомендуется) |
+| `TERABOX_JSTOKEN` | статический `jsToken` | нет — сервер получает его сам со страницы `/main` |
 | `TERABOX_APP_ID` | `250528` | нет (по умолчанию `250528`) |
 | `TERABOX_DIR` | `/modern-messenger` | нет (папка в TeraBox) |
-| `TERABOX_BROWSER_ID` | значение cookie `browserid` | нет |
 | `TERABOX_BDSTOKEN` | значение `bdstoken` | нет |
 
 После сохранения переменных Render перезапустит сервис. Секреты храните только в переменных окружения,
