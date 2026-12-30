@@ -1,16 +1,29 @@
 'use strict';
-// Облачное хранилище вложений (TeraBox-совместимый адаптер, тестовый режим).
-// Сейчас работает тестовый бэкенд: байты файлов хранятся на сервере (таблица cloud_files).
-// В сообщении хранится мета-вложение с полем cloudId; получатель скачивает файл с сервера.
+// Облачное хранилище вложений: TeraBox-совместимый адаптер.
+// Два режима работы:
+//  1) terabox — если заданы TERABOX_NDUS и TERABOX_JSTOKEN (неофициальный API TeraBox через terabox-upload-tool):
+//     байты файлов лежат в аккаунте TeraBox, в базе мессенджера — только метаданные (storage='terabox', remote_key, remote_id);
+//  2) test — тестовый режим: байты файлов лежат в базе (таблица cloud_files, storage='test').
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const KINDS = ['image', 'video', 'file', 'sticker'];
+const MIME_EXT = {
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif',
+  'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov', 'video/x-msvideo': '.avi', 'video/3gpp': '.3gp',
+  'audio/mpeg': '.mp3', 'audio/ogg': '.ogg', 'audio/wav': '.wav', 'application/pdf': '.pdf'
+};
 
-function envMb(name, def) {
+function envNum(name, def, min) {
   const n = Number(process.env[name]);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : def;
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : def;
 }
+
+function envMb(name, def) { return envNum(name, def, 1); }
+function envDays(name, def) { return envNum(name, def, 0); }
 
 function httpError(status, code, message) {
   const e = new Error(message);
@@ -51,34 +64,67 @@ function cleanName(raw, fallback) {
   return (s || fallback || 'файл').slice(0, 140);
 }
 
-function createCloud({ db }) {
+// Расширение для имени файла в TeraBox: из исходного имени (латиница/цифры) или по MIME.
+function sanitizeExt(name, mime) {
+  const m = /\.([a-z0-9]{1,8})$/i.exec(String(name || ''));
+  if (m) return '.' + m[1].toLowerCase();
+  return MIME_EXT[mime] || '';
+}
+
+function createCloud({ db, options }) {
+  options = options || {};
+  const remoteDir = String(options.dir || process.env.TERABOX_DIR || '/modern-messenger').replace(/\/+$/, '') || '/modern-messenger';
+  const tbCreds = options.terabox || {
+    ndus: process.env.TERABOX_NDUS || '',
+    jsToken: process.env.TERABOX_JSTOKEN || '',
+    appId: process.env.TERABOX_APP_ID || '250528',
+    bdstoken: process.env.TERABOX_BDSTOKEN || '',
+    browserId: process.env.TERABOX_BROWSER_ID || ''
+  };
+  const fetchFn = options.fetch || global.fetch;
+  let uploader = options.teraboxUploader || null;
+  let initError = null;
+  if (!uploader && tbCreds.ndus && tbCreds.jsToken) {
+    try {
+      const TeraboxUploader = require('terabox-upload-tool');
+      uploader = new TeraboxUploader({
+        ndus: tbCreds.ndus, jsToken: tbCreds.jsToken, appId: tbCreds.appId || '250528',
+        bdstoken: tbCreds.bdstoken || '', browserId: tbCreds.browserId || ''
+      });
+    } catch (err) {
+      initError = err;
+      console.error('[cloud] TeraBox: не удалось инициализировать terabox-upload-tool:', (err && err.message) || err);
+    }
+  }
+  const teraboxOn = !!uploader;
   const maxFileSize = envMb('CLOUD_MAX_FILE_MB', 10) * 1024 * 1024;
-  const quotaPerUser = envMb('CLOUD_QUOTA_MB', 200) * 1024 * 1024;
-  const maxNameLen = 140;
+  const quotaPerUser = envMb('CLOUD_QUOTA_MB', teraboxOn ? 2048 : 200) * 1024 * 1024;
+  const retentionDays = envDays('CLOUD_RETENTION_DAYS', 30);
+  const dbBudgetMb = envMb('CLOUD_DB_BUDGET_MB', 400);
+  let remoteDirReady = false;
 
   function info() {
+    if (teraboxOn) {
+      return {
+        enabled: true, mode: 'terabox', backend: 'terabox', label: 'TeraBox (1 ТБ)',
+        note: 'Файлы хранятся в аккаунте TeraBox (неофициальный API), в базе мессенджера — только метаданные.',
+        maxFileSize, quotaPerUser, remoteDir
+      };
+    }
     return {
-      enabled: true,
-      mode: 'test',
-      backend: 'test',
-      label: 'TeraBox (тестовый режим)',
-      note: 'Тестовый режим: файлы хранятся на сервере мессенджера, а не в самом TeraBox. Официального API загрузки у TeraBox нет.',
-      maxFileSize,
-      quotaPerUser
+      enabled: true, mode: 'test', backend: 'test', label: 'TeraBox (тестовый режим)',
+      note: initError
+        ? 'TeraBox не инициализирован — работает тестовый режим на сервере мессенджера.'
+        : 'Тестовый режим: файлы хранятся на сервере мессенджера, а не в самом TeraBox. Официального API загрузки у TeraBox нет.',
+      maxFileSize, quotaPerUser, remoteDir
     };
   }
 
   function toMeta(row) {
     return {
-      cloudId: row.id,
-      id: row.id,
-      storage: row.storage,
-      remoteKey: row.remote_key || null,
-      kind: row.kind,
-      name: row.name,
-      mime: row.mime,
-      size: Number(row.size) || 0,
-      sha256: row.sha256,
+      cloudId: row.id, id: row.id, storage: row.storage,
+      remoteKey: row.remote_key || null, remoteId: row.remote_id || null,
+      kind: row.kind, name: row.name, mime: row.mime, size: Number(row.size) || 0, sha256: row.sha256,
       url: '/api/cloud/files/' + row.id,
       createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : new Date(row.created_at).toISOString()
     };
@@ -87,6 +133,50 @@ function createCloud({ db }) {
   async function usage(ownerId) {
     const r = await db.query('select coalesce(sum(size), 0)::bigint as used, count(*)::int as files from cloud_files where owner_id = $1', [ownerId]);
     return { used: Number(r.rows[0].used) || 0, files: r.rows[0].files || 0 };
+  }
+
+  function tbErr(res, what) {
+    const m = res && res.message ? (typeof res.message === 'string' ? res.message : JSON.stringify(res.message)) : '';
+    return httpError(502, 'storage_error', 'TeraBox: не удалось ' + what + (m ? ' (' + m.slice(0, 200) + ')' : '') + '.');
+  }
+
+  async function tbEnsureDir() {
+    if (remoteDirReady) return;
+    try { await uploader.createDirectory(remoteDir); } catch (_) { /* папка уже есть или ошибка проверится при загрузке */ }
+    remoteDirReady = true;
+  }
+
+  async function tbFindFsId(fsPath, fileName) {
+    try {
+      const res = await uploader.fetchFileList(remoteDir);
+      if (!res || !res.success) return null;
+      const list = (res.data && res.data.list) || [];
+      const hit = list.find((x) => x && (x.path === fsPath || (fileName && x.server_filename === fileName)));
+      return hit && hit.fs_id != null ? String(hit.fs_id) : null;
+    } catch (_) { return null; }
+  }
+
+  async function putToTerabox(buf, ext) {
+    const remoteName = 'mm_' + crypto.randomUUID() + ext;
+    // Библиотека TeraBox берёт имя файла из basename локального пути, поэтому кладём временный файл
+    // в отдельную папку с нужным именем — тогда и в облаке файл получит имя mm_<uuid>.<ext>.
+    const tmpDir = path.join(os.tmpdir(), 'mm-tb-' + crypto.randomBytes(8).toString('hex'));
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmp = path.join(tmpDir, remoteName);
+    fs.writeFileSync(tmp, buf);
+    try {
+      await tbEnsureDir();
+      const res = await uploader.uploadFile(tmp, null, remoteDir);
+      if (!res || !res.success) throw tbErr(res, 'загрузить файл');
+      const details = res.fileDetails || {};
+      const fsPath = details.path || (remoteDir + '/' + remoteName);
+      let fsId = details.fs_id != null ? String(details.fs_id) : null;
+      if (!fsId) fsId = await tbFindFsId(fsPath, remoteName);
+      return { remoteKey: fsPath, remoteId: fsId };
+    } finally {
+      try { fs.unlinkSync(tmp); } catch (_) { /* уже удалён */ }
+      try { fs.rmdirSync(tmpDir); } catch (_) { /* папка уже удалена */ }
+    }
   }
 
   async function put({ ownerId, buf, name, kind, mime }) {
@@ -108,37 +198,78 @@ function createCloud({ db }) {
       else if (vid) finalMime = vid;
       if (!finalMime) finalMime = 'application/octet-stream';
     }
-    const fname = cleanName(name, k === 'sticker' ? 'Стикер' : k === 'image' ? 'Фото' : k === 'video' ? 'Видео' : 'файл').slice(0, maxNameLen);
+    const fname = cleanName(name, k === 'sticker' ? 'Стикер' : k === 'image' ? 'Фото' : k === 'video' ? 'Видео' : 'файл');
     const used = await usage(ownerId);
     if (used.used + buf.length > quotaPerUser) {
-      throw httpError(413, 'quota_exceeded', 'Закончилось место в тестовом облаке: занято ' + Math.round(used.used / (1024 * 1024)) + ' МБ из ' + Math.round(quotaPerUser / (1024 * 1024)) + ' МБ.');
+      throw httpError(413, 'quota_exceeded', 'Закончилось место в облаке: занято ' + Math.round(used.used / (1024 * 1024)) + ' МБ из ' + Math.round(quotaPerUser / (1024 * 1024)) + ' МБ.');
     }
     const sha = crypto.createHash('sha256').update(buf).digest('hex');
+
+    if (teraboxOn) {
+      let remote;
+      try { remote = await putToTerabox(buf, sanitizeExt(fname, finalMime)); }
+      catch (err) {
+        if (err && err.status) throw err;
+        throw httpError(502, 'storage_error', 'TeraBox: ошибка загрузки — ' + ((err && err.message) || 'неизвестная ошибка'));
+      }
+      const r = await db.query(
+        "insert into cloud_files (owner_id, storage, remote_key, remote_id, name, mime, kind, size, sha256, data) values ($1, 'terabox', $2, $3, $4, $5, $6, $7, $8, null) returning id::int as id, storage, remote_key, remote_id, kind, name, mime, size, sha256, created_at",
+        [ownerId, remote.remoteKey, remote.remoteId, fname, finalMime, k, buf.length, sha]);
+      return toMeta(r.rows[0]);
+    }
+
     const r = await db.query(
-      'insert into cloud_files (owner_id, storage, name, mime, kind, size, sha256, data) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id::int as id, storage, remote_key, kind, name, mime, size, sha256, created_at',
-      [ownerId, 'test', fname, finalMime, k, buf.length, sha, buf]);
+      "insert into cloud_files (owner_id, storage, name, mime, kind, size, sha256, data) values ($1, 'test', $2, $3, $4, $5, $6, $7) returning id::int as id, storage, remote_key, remote_id, kind, name, mime, size, sha256, created_at",
+      [ownerId, fname, finalMime, k, buf.length, sha, buf]);
     return toMeta(r.rows[0]);
   }
 
   async function row(id) {
-    const r = await db.query('select id::int as id, owner_id::int as owner_id, storage, remote_key, kind, name, mime, size, sha256, created_at from cloud_files where id = $1', [id]);
+    const r = await db.query('select id::int as id, owner_id::int as owner_id, storage, remote_key, remote_id, kind, name, mime, size, sha256, created_at from cloud_files where id = $1', [id]);
     return r.rows[0] || null;
   }
 
   async function data(id) {
-    const r = await db.query('select mime, name, data from cloud_files where id = $1', [id]);
+    const r = await db.query('select storage, remote_key, remote_id, mime, name, data from cloud_files where id = $1', [id]);
     const rowData = r.rows[0];
     if (!rowData) return null;
+    if (rowData.storage === 'terabox') {
+      if (!teraboxOn) throw httpError(503, 'storage_unavailable', 'TeraBox не настроен на сервере.');
+      let fsId = rowData.remote_id || null;
+      if (!fsId) {
+        fsId = await tbFindFsId(rowData.remote_key, path.basename(String(rowData.remote_key || '')));
+        if (fsId) await db.query('update cloud_files set remote_id = $2 where id = $1', [id, fsId]);
+      }
+      if (!fsId) throw httpError(502, 'storage_error', 'TeraBox: файл не найден в облаке.');
+      let dl;
+      try { dl = await uploader.downloadFile(fsId); }
+      catch (err) { throw httpError(502, 'storage_error', 'TeraBox: ошибка получения ссылки — ' + ((err && err.message) || 'неизвестная ошибка')); }
+      if (!dl || !dl.success || !dl.downloadLink) throw tbErr(dl, 'получить ссылку на скачивание');
+      let res;
+      try {
+        res = await fetchFn(dl.downloadLink, { headers: { 'User-Agent': 'Mozilla/5.0', Cookie: 'ndus=' + tbCreds.ndus } });
+      } catch (err) { throw httpError(502, 'storage_error', 'TeraBox: не удалось скачать файл.'); }
+      if (!res || !res.ok) throw httpError(502, 'storage_error', 'TeraBox: сервер хранения вернул ошибку ' + (res ? res.status : ''));
+      const buf = Buffer.from(await res.arrayBuffer());
+      return { mime: rowData.mime, name: rowData.name, data: buf };
+    }
     return { mime: rowData.mime, name: rowData.name, data: Buffer.isBuffer(rowData.data) ? rowData.data : Buffer.from(rowData.data || []) };
   }
 
   async function remove(id, ownerId) {
-    const r = await db.query('delete from cloud_files where id = $1 and owner_id = $2 returning id', [id, ownerId]);
-    return r.rowCount > 0;
+    const r = await db.query('select storage, remote_key, remote_id from cloud_files where id = $1 and owner_id = $2', [id, ownerId]);
+    const rowR = r.rows[0];
+    if (!rowR) return false;
+    if (rowR.storage === 'terabox' && teraboxOn && rowR.remote_key) {
+      try { await uploader.deleteFiles([rowR.remote_key]); }
+      catch (err) { console.error('[cloud] TeraBox: не удалось удалить файл из облака:', (err && err.message) || err); }
+    }
+    const del = await db.query('delete from cloud_files where id = $1 and owner_id = $2 returning id', [id, ownerId]);
+    return del.rowCount > 0;
   }
 
   async function list(ownerId) {
-    const r = await db.query('select id::int as id, storage, remote_key, kind, name, mime, size, sha256, created_at from cloud_files where owner_id = $1 order by id desc limit 200', [ownerId]);
+    const r = await db.query('select id::int as id, storage, remote_key, remote_id, kind, name, mime, size, sha256, created_at from cloud_files where owner_id = $1 order by id desc limit 200', [ownerId]);
     const stats = await usage(ownerId);
     return { files: r.rows.map(toMeta), used: stats.used, filesCount: stats.files, quota: quotaPerUser, maxFileSize };
   }
@@ -159,7 +290,34 @@ function createCloud({ db }) {
     return r.rows.length > 0;
   }
 
-  return { info, put, row, data, remove, list, canAccess, usage, maxFileSize, quotaPerUser };
+  // Автоочистка, чтобы не заполнить базу (1 ГБ Neon): удаляем старые тестовые вложения
+  // и следим, чтобы байты тестового режима не превышали CLOUD_DB_BUDGET_MB.
+  async function cleanup() {
+    const out = { removedOld: 0, removedOverBudget: 0 };
+    if (retentionDays > 0) {
+      try {
+        const del = await db.query(
+          "delete from cloud_files where storage = 'test' and created_at < now() - ($1::int * interval '1 day') returning id",
+          [retentionDays]);
+        out.removedOld = del.rowCount || 0;
+      } catch (err) { console.error('[cloud] cleanup old:', (err && err.message) || err); }
+    }
+    try {
+      const usedRes = await db.query("select coalesce(sum(size), 0)::bigint as used from cloud_files where storage = 'test'");
+      let bytes = Number(usedRes.rows[0].used) || 0;
+      const budget = dbBudgetMb * 1024 * 1024;
+      while (bytes > budget) {
+        const del = await db.query(
+          "delete from cloud_files where id = (select id from cloud_files where storage = 'test' order by created_at asc, id asc limit 1) returning size");
+        if (!del.rows.length) break;
+        bytes -= Number(del.rows[0].size) || 0;
+        out.removedOverBudget++;
+      }
+    } catch (err) { console.error('[cloud] cleanup budget:', (err && err.message) || err); }
+    return out;
+  }
+
+  return { info, put, row, data, remove, list, canAccess, usage, cleanup, maxFileSize, quotaPerUser };
 }
 
 module.exports = { createCloud, detectImageMime, detectVideoMime, KINDS };

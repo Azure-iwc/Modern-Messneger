@@ -120,6 +120,13 @@ function createApp({ db, repo, hub, fcm }) {
   // Push-уведомления через FCM: выключены, пока не заданы FIREBASE_ANDROID_CONFIG и FIREBASE_SERVICE_ACCOUNT.
   const push = fcm || createFcm();
   const cloud = createCloud({ db });
+  // Периодическая автоочистка облака (старые тестовые вложения, бюджет байтов в базе).
+  try {
+    const cleanupTimer = setInterval(() => {
+      cloud.cleanup().catch((err) => console.error('[cloud] cleanup:', (err && err.message) || err));
+    }, 60 * 60 * 1000);
+    if (cleanupTimer.unref) cleanupTimer.unref();
+  } catch (_) { /* таймеры недоступны */ }
   const publicDir = path.join(__dirname, '..', 'public');
   let bots = null; // создаётся после определения deliverPush
   const api = express.Router();
@@ -287,7 +294,12 @@ function createApp({ db, repo, hub, fcm }) {
     const meta = id ? await cloud.row(id) : null;
     if (!meta) return fail(res, 404, 'not_found', 'Файл не найден.');
     if (!(await cloud.canAccess(req.user.id, id))) return fail(res, 403, 'forbidden', 'Нет доступа к файлу.');
-    const d = await cloud.data(id);
+    let d;
+    try { d = await cloud.data(id); }
+    catch (err) {
+      if (err && err.status) return fail(res, err.status, err.code || 'storage_error', err.message);
+      throw err;
+    }
     if (!d) return fail(res, 404, 'not_found', 'Файл не найден.');
     res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
     const inline = /^(image|video|audio)\//.test(meta.mime);
@@ -363,6 +375,7 @@ function createApp({ db, repo, hub, fcm }) {
     const offset = toId(q.offset) || 0;
     const limit = toId(q.limit) || 50;
     if (offset > 0) await repo.pruneBotUpdates(req.bot.id, offset);
+    await repo.cleanupBotUpdates(req.bot.id).catch(() => {});
     const updates = await repo.getBotUpdates(req.bot.id, offset, limit);
     res.json({ ok: true, updates });
   }));

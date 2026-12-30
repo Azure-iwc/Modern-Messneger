@@ -122,6 +122,8 @@ function createBots({ db, repo, hub, deliverPush }) {
         }
       };
       await repo.enqueueBotUpdate(bot.id, payload);
+      // Очередь не должна расти бесконечно: держим не больше 200 последних обновлений и не старше 7 дней.
+      if (repo.cleanupBotUpdates) await repo.cleanupBotUpdates(bot.id).catch(() => {});
     }
   }
 

@@ -1085,6 +1085,19 @@ function createRepo(db) {
   async function pruneBotUpdates(botId, upToId) {
     await db.query('delete from bot_updates where bot_id = $1 and id <= $2', [botId, upToId]);
   }
+  // Автоочистка очереди бота: держим не больше keep последних обновлений и не старше days дней.
+  async function cleanupBotUpdates(botId, opts) {
+    opts = opts || {};
+    const keep = Math.max(1, Math.min(5000, Number(opts.keep) || 200));
+    const days = Math.max(1, Math.min(365, Number(opts.days) || 7));
+    const r = await db.query(
+      `delete from bot_updates
+        where bot_id = $1
+          and (created_at < now() - ($2::int * interval '1 day')
+               or id < (select id from bot_updates where bot_id = $1 order by id desc offset $3 limit 1))`,
+      [botId, days, keep - 1]);
+    return r.rowCount || 0;
+  }
   async function chatBotMembers(chatId) {
     const r = await db.query(BOT_SELECT + 'join chat_members cm on cm.user_id = b.user_id where cm.chat_id = $1 order by b.id', [chatId]);
     return r.rows.map(botToPublic);
@@ -1097,7 +1110,7 @@ function createRepo(db) {
   return {
     setPresence(fn) { isOnline = fn; },
     createBot, findBotByTokenHash, findBotByUserId, findBotByUsername, getBotById, listBotsFor, countOwnedBots, deleteBot,
-    enqueueBotUpdate, getBotUpdates, pruneBotUpdates, chatBotMembers, getChatInfo,
+    enqueueBotUpdate, getBotUpdates, pruneBotUpdates, cleanupBotUpdates, chatBotMembers, getChatInfo,
     savePushToken, deletePushToken, deletePushTokens, pushTokensForUsers,
     toUser, toMessage,
     createUser, findByUsername, getUserById, existingUserIds, countUsers, updateProfile, listUsers,

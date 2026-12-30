@@ -226,3 +226,5 @@ create table if not exists bot_updates (
   created_at timestamptz not null default now()
 );
 create index if not exists bot_updates_bot_idx on bot_updates(bot_id, id);
+-- TeraBox-бэкенд: идентификатор файла в облаке TeraBox (fs_id) для скачивания и удаления.
+alter table cloud_files add column if not exists remote_id text;
