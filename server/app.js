@@ -7,6 +7,8 @@ const express = require('express');
 const auth = require('./auth');
 const { COLORS, ADMIN_LOGINS } = require('./repo');
 const { createFcm } = require('./fcm');
+const { createCloud } = require('./cloud');
+const { createBots, hashToken, newToken } = require('./bots');
 
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const MAX_MESSAGE = 4000;
@@ -29,7 +31,10 @@ function validateAttachment(raw) {
   if (!id || !kind || !name || !mime) return { ok: false, message: 'Вложение: укажите файл заново.' };
   if (!Number.isInteger(size) || size < 1 || size > MAX_ATTACH_SIZE) return { ok: false, message: 'Вложение: недопустимый размер файла.' };
   if (kind === 'sticker' && !mime.startsWith('image/')) return { ok: false, message: 'Стикер должен быть картинкой.' };
-  return { ok: true, attachment: { id, kind, name, size, mime } };
+  const cloudId = toId(raw.cloudId);
+  const attachment = { id, kind, name, size, mime };
+  if (cloudId) attachment.cloudId = cloudId;
+  return { ok: true, attachment };
 }
 
 function toId(v) {
@@ -114,13 +119,16 @@ function createApp({ db, repo, hub, fcm }) {
 
   // Push-уведомления через FCM: выключены, пока не заданы FIREBASE_ANDROID_CONFIG и FIREBASE_SERVICE_ACCOUNT.
   const push = fcm || createFcm();
+  const cloud = createCloud({ db });
   const publicDir = path.join(__dirname, '..', 'public');
+  let bots = null; // создаётся после определения deliverPush
   const api = express.Router();
   const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
   const fail = (res, status, code, message, field) => res.status(status).json({ error: field ? { code, message, field } : { code, message } });
   const publicUser = (row) => repo.toUser(row);
   const authLimiter = makeLimiter({ windowMs: 5 * 60 * 1000, max: 40 });
   const rawUpload = express.raw({ type: () => true, limit: MAX_AVATAR + 1024 });
+  const rawCloud = express.raw({ type: () => true, limit: cloud.maxFileSize + 64 * 1024 });
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -178,6 +186,9 @@ function createApp({ db, repo, hub, fcm }) {
       console.error('[push] ошибка отправки:', (err && err.message) || err);
     }
   }
+
+  bots = createBots({ db, repo, hub, deliverPush });
+  bots.ensureBuiltin().catch(() => {});
 
   // Конфигурация FCM для Android-приложения (не секрет: те же данные лежат в google-services.json APK).
   api.get('/push/config', (req, res) => {
@@ -240,8 +251,141 @@ function createApp({ db, repo, hub, fcm }) {
   }));
 
   api.get('/me', auth.requireAuth, (req, res) => {
-    res.json({ user: publicUser(req.user) });
+    res.json({ user: publicUser(req.user), cloud: cloud.info() });
   });
+
+  /* ---------- Облачные вложения (TeraBox-совместимый адаптер, тестовый режим) ---------- */
+  api.get('/cloud/config', auth.requireAuth, (req, res) => {
+    res.json(cloud.info());
+  });
+  api.post('/cloud/files', auth.requireAuth, rawCloud, ah(async (req, res) => {
+    const q = req.query || {};
+    const name = typeof q.name === 'string' ? q.name : '';
+    const kind = typeof q.kind === 'string' ? q.kind : 'file';
+    const ct = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].split(';')[0].trim() : '';
+    const buf = Buffer.isBuffer(req.body) ? req.body : null;
+    try {
+      const file = await cloud.put({ ownerId: req.user.id, buf, name, kind, mime: ct });
+      res.status(201).json({ file, cloud: cloud.info() });
+    } catch (err) {
+      if (err && err.status) return fail(res, err.status, err.code || 'validation', err.message, 'file');
+      throw err;
+    }
+  }));
+  api.get('/cloud/files', auth.requireAuth, ah(async (req, res) => {
+    res.json(await cloud.list(req.user.id));
+  }));
+  // Скачивание: в нативном приложении тег <img>/<video>/<a> не умеет заголовок Authorization,
+  // поэтому допускается токен в query (?token=…), как и у аватарок.
+  api.get('/cloud/files/:id', ah(async (req, res, next) => {
+    if (!req.user && typeof req.query.token === 'string' && req.query.token) {
+      req.user = await auth.userByToken(db, req.query.token);
+    }
+    next();
+  }), auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const meta = id ? await cloud.row(id) : null;
+    if (!meta) return fail(res, 404, 'not_found', 'Файл не найден.');
+    if (!(await cloud.canAccess(req.user.id, id))) return fail(res, 403, 'forbidden', 'Нет доступа к файлу.');
+    const d = await cloud.data(id);
+    if (!d) return fail(res, 404, 'not_found', 'Файл не найден.');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    const inline = /^(image|video|audio)\//.test(meta.mime);
+    res.setHeader('Content-Disposition', (inline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(meta.name || 'file'));
+    res.type(meta.mime);
+    res.send(d.data);
+  }));
+  api.delete('/cloud/files/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const ok = id ? await cloud.remove(id, req.user.id) : false;
+    if (!ok) return fail(res, 404, 'not_found', 'Файл не найден.');
+    res.json({ ok: true });
+  }));
+
+  /* ---------- Боты ---------- */
+  const MAX_BOTS_PER_USER = 10;
+  api.get('/bots', auth.requireAuth, ah(async (req, res) => {
+    await bots.ensureBuiltin();
+    const list = await repo.listBotsFor(req.user.id);
+    res.json({
+      bots: list,
+      mine: list.filter((b) => !b.builtin),
+      directory: list.filter((b) => b.builtin),
+      maxBots: MAX_BOTS_PER_USER
+    });
+  }));
+  api.post('/bots', auth.requireAuth, ah(async (req, res) => {
+    const body = req.body || {};
+    const username = normUsername(body.username);
+    if (!USERNAME_RE.test(username)) return fail(res, 400, 'validation', 'Логин бота: от 3 до 20 символов — латинские буквы, цифры и подчёркивание.', 'username');
+    if (['azure', 'admin', 'root', 'support', 'system'].includes(username)) return fail(res, 400, 'validation', 'Этот логин зарезервирован. Придумайте другой.', 'username');
+    const name = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
+    if (name.length < 1 || name.length > 40) return fail(res, 400, 'validation', 'Имя бота: от 1 до 40 символов.', 'name');
+    const description = typeof body.description === 'string' ? body.description.trim().replace(/\s+/g, ' ').slice(0, 200) : '';
+    const owned = await repo.countOwnedBots(req.user.id);
+    if (owned >= MAX_BOTS_PER_USER) return fail(res, 400, 'validation', 'Можно создать не более ' + MAX_BOTS_PER_USER + ' ботов.');
+    if (await repo.findByUsername(username)) return fail(res, 409, 'username_taken', 'Этот логин уже занят. Придумайте другой.', 'username');
+    const token = newToken();
+    let bot;
+    try {
+      bot = await repo.createBot({ ownerId: req.user.id, username, displayName: name, description, tokenHash: hashToken(token), tokenPrefix: token.slice(0, 9), builtin: false });
+    } catch (err) {
+      if (err && err.code === '23505') return fail(res, 409, 'username_taken', 'Этот логин уже занят. Придумайте другой.', 'username');
+      throw err;
+    }
+    const user = await repo.getUserById(bot.userId);
+    res.status(201).json({ bot, token, user: user ? publicUser(user) : null });
+  }));
+  api.delete('/bots/:id', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const bot = id ? await repo.getBotById(id) : null;
+    if (!bot || bot.builtin) return fail(res, 404, 'not_found', 'Бот не найден.');
+    if (bot.ownerId !== req.user.id && !req.user.is_admin) return fail(res, 403, 'forbidden', 'Удалить бота может только его владелец.');
+    await repo.deleteBot(id);
+    res.json({ ok: true });
+  }));
+
+  // Bot API: запросы от имени бота с заголовком Authorization: Bearer <токен бота>.
+  const botAuth = ah(async (req, res, next) => {
+    const h = String(req.headers.authorization || '');
+    const token = (h.toLowerCase().startsWith('bearer ') ? h.slice(7).trim() : '') || String(req.headers['x-bot-token'] || '').trim();
+    if (!token) return fail(res, 401, 'unauthorized', 'Нужен токен бота: Authorization: Bearer <токен>.');
+    const bot = await repo.findBotByTokenHash(hashToken(token));
+    if (!bot) return fail(res, 401, 'unauthorized', 'Неверный токен бота.');
+    req.bot = bot;
+    next();
+  });
+  api.get('/bot/getMe', botAuth, (req, res) => {
+    res.json({ ok: true, bot: req.bot });
+  });
+  api.get('/bot/getUpdates', botAuth, ah(async (req, res) => {
+    const q = req.query || {};
+    const offset = toId(q.offset) || 0;
+    const limit = toId(q.limit) || 50;
+    if (offset > 0) await repo.pruneBotUpdates(req.bot.id, offset);
+    const updates = await repo.getBotUpdates(req.bot.id, offset, limit);
+    res.json({ ok: true, updates });
+  }));
+  api.post('/bot/sendMessage', botAuth, ah(async (req, res) => {
+    const b = req.body || {};
+    const chatId = toId(b.chat_id);
+    if (!chatId || !(await repo.isMember(db, chatId, req.bot.userId))) return fail(res, 404, 'not_found', 'Чат не найден или бот не состоит в нём.');
+    const text = typeof b.text === 'string' ? b.text.replace(/\r\n/g, '\n').trim() : '';
+    const att = validateAttachment(b.attachment);
+    if (!att.ok) return fail(res, 400, 'validation', att.message, 'attachment');
+    if (!text && !att.attachment) return fail(res, 400, 'validation', 'Сообщение не может быть пустым.', 'text');
+    if (text.length > MAX_MESSAGE) return fail(res, 400, 'validation', 'Слишком длинное сообщение — до ' + MAX_MESSAGE + ' символов.', 'text');
+    const message = await repo.insertMessage(chatId, req.bot.userId, text, att.attachment);
+    await bots.broadcastMessage(chatId, message, req.bot.name, req.bot.userId);
+    res.status(201).json({ ok: true, message });
+  }));
+  api.get('/bot/getChat', botAuth, ah(async (req, res) => {
+    const chatId = toId((req.query || {}).chat_id);
+    if (!chatId || !(await repo.isMember(db, chatId, req.bot.userId))) return fail(res, 404, 'not_found', 'Чат не найден.');
+    const info = await repo.getChatInfo(chatId);
+    const members = await repo.memberIds(chatId);
+    res.json({ ok: true, chat: { id: chatId, kind: info ? info.kind : 'direct', title: info ? info.title : null, members_count: members.length } });
+  }));
 
   api.patch('/me', auth.requireAuth, ah(async (req, res) => {
     const body = req.body || {};
@@ -402,6 +546,7 @@ function createApp({ db, repo, hub, fcm }) {
       kind: 'chat', chatId, tag: 'chat-' + chatId,
       title: req.user.display_name || ('#' + req.user.username), body: pushPreview(message), senderId: req.user.id
     });
+    if (bots) { try { await bots.onChatMessage(chatId, message); } catch (err) { console.error('[bots] ошибка обработки сообщения:', (err && err.message) || err); } }
     const chat = await repo.chatPayloadFor(chatId, req.user.id);
     res.status(201).json({ message, chat });
   }));

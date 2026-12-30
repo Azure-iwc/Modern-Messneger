@@ -185,3 +185,44 @@ create table if not exists push_tokens (
   updated_at timestamptz not null default now()
 );
 create index if not exists push_tokens_user_idx on push_tokens(user_id);
+
+-- Облачные вложения (тестовый режим TeraBox-совместимого хранилища): байты файлов, фото и видео
+-- лежат на сервере в таблице ниже, а в сообщении хранится ссылка cloudId.
+create table if not exists cloud_files (
+  id bigint generated always as identity primary key,
+  owner_id bigint not null references users(id) on delete cascade,
+  storage text not null default 'test',
+  remote_key text,
+  name text not null,
+  mime text not null default 'application/octet-stream',
+  kind text not null default 'file',
+  size integer not null,
+  sha256 text not null,
+  data bytea,
+  created_at timestamptz not null default now()
+);
+create index if not exists cloud_files_owner_idx on cloud_files(owner_id);
+-- Боты мессенджера: бот — это пользователь с флагом is_bot и записью в bots.
+alter table users add column if not exists is_bot boolean not null default false;
+
+create table if not exists bots (
+  id bigint generated always as identity primary key,
+  user_id bigint not null unique references users(id) on delete cascade,
+  owner_id bigint references users(id) on delete set null,
+  username text not null unique,
+  name text not null,
+  description text not null default '',
+  token_hash text not null unique,
+  token_prefix text not null,
+  builtin boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+-- очередь обновлений для ботов (getUpdates): сообщения, написанные боту
+create table if not exists bot_updates (
+  id bigint generated always as identity primary key,
+  bot_id bigint not null references bots(id) on delete cascade,
+  payload text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists bot_updates_bot_idx on bot_updates(bot_id, id);

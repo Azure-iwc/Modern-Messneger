@@ -98,10 +98,12 @@
     serverMembersOpen: false, confirmLeaveServer: false, confirmDeleteServer: false, loadingOlderServer: false, serverBusy: false,
     svTitle: '', svDesc: '', svColor: null, svEditTitle: '', svEditDesc: '', svEditColor: null, svChannelTitle: '', svChannelDesc: '',
     adminTab: 'overview', adminStats: null, adminUsers: [], adminContent: null, adminQ: '', adminLoading: false, adminConfirm: null, adminTimer: null,
-    call: null, callDraft: '', callSeq: 0
+    call: null, callDraft: '', callSeq: 0,
+    botToken: '', botBusy: false
   };
   const data = {
     user: null, users: new Map(), online: new Set(), chats: new Map(),
+    cloud: null, bots: { directory: [], mine: [], maxBots: 10 }, blobs: new Set(),
     messages: new Map(), hasMore: new Map(), typing: new Map(), drafts: new Map(), pending: [],
     channels: new Map(), communities: new Map(), channelMessages: new Map(), channelHasMore: new Map(),
     servers: new Map(), serverMessages: new Map(), serverHasMore: new Map(), serverMembers: new Map(),
@@ -390,6 +392,7 @@
     }
     const p = chat.peer;
     if (!p) return 'собеседник недоступен';
+    if (p.isBot) return 'бот';
     return uiOnline(p.id, p.online) ? 'в сети' : fmtLastSeen(p && (p.lastSeenAt || (data.users.get(p.id) || {}).lastSeenAt));
   }
   function uiOnline(id, fallback) {
@@ -427,6 +430,10 @@
   }
   function serverTagBadge(sv) {
     return sv && sv.tag ? '<span class="utag sv-tag" title="Тег сервера">' + esc(sv.tag) + '</span>' : '';
+  }
+  // Плашка «БОТ» рядом с именем бота.
+  function botBadge(entity) {
+    return entity && entity.isBot ? '<span class="utag bot-tag" title="Бот">БОТ</span>' : '';
   }
   async function loadMyTags() {
     if (!data.user) return;
@@ -606,6 +613,7 @@
     catch (err) { if (err.status === 401) { showAuth(); return; } showToast({ title: 'Не удалось загрузить данные', text: err.message }); }
     $('#auth').hidden = true; $('#app').hidden = false;
     applyPrefs();
+    syncAttachmentButtons();
     ui.peopleQ = ''; ui.search = ''; ui.channelsQ = ''; ui.communitiesQ = ''; ui.serversQ = '';
     connectWS();
     initAndroidPush().catch(() => {});
@@ -648,7 +656,7 @@
     const [meRes, chatsRes, usersRes, channelsRes, communitiesRes, serversRes] = await Promise.all([
       api('GET', '/api/me'), api('GET', '/api/chats'), api('GET', '/api/users'), api('GET', '/api/channels'), api('GET', '/api/communities'), api('GET', '/api/servers')
     ]);
-    data.user = meRes.user; upsertUser(meRes.user);
+    data.user = meRes.user; data.cloud = meRes.cloud || null; upsertUser(meRes.user);
     data.online = new Set(); usersRes.users.forEach((u) => { upsertUser(u); if (u.online) data.online.add(u.id); }); data.online.add(data.user.id);
     data.chats = new Map(); chatsRes.chats.forEach((c) => { rememberChatUsers(c); data.chats.set(c.id, c); });
     data.channels = new Map(); ui.channelsTotal = channelsRes.total || 0;
@@ -1237,7 +1245,7 @@
     const dot = (c.kind === 'direct' && c.peer && uiOnline(c.peer.id, c.peer.online)) ? '<span class="ci-dot" aria-hidden="true"></span>' : '';
     return '<button type="button" class="chat-item" data-action="open-chat" data-id="' + c.id + '"' + (active ? ' aria-current="true"' : '') + ' aria-label="' + esc(title + (c.unread ? ', непрочитанных: ' + c.unread : '') + '. ' + previewText(c)) + '">' +
       '<span class="ci-ava' + (c.kind === 'group' ? ' group' : '') + '" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + chatAvatarInner(c) + dot + '</span>' +
-      '<span class="ci-body"><span class="ci-top"><span class="ci-name">' + esc(title) + (c.kind === 'direct' && c.peer ? ' ' + tagBadge(c.peer) : '') + '</span><span class="ci-time">' + time + '</span></span>' +
+      '<span class="ci-body"><span class="ci-top"><span class="ci-name">' + esc(title) + (c.kind === 'direct' && c.peer ? ' ' + botBadge(c.peer) + ' ' + tagBadge(c.peer) : '') + '</span><span class="ci-time">' + time + '</span></span>' +
       '<span class="ci-bottom"><span class="ci-preview' + (typing ? ' typing' : '') + '">' + esc(previewText(c)) + '</span>' + (c.unread ? '<span class="ci-badge">' + (c.unread > 99 ? '99+' : c.unread) + '</span>' : '') + '</span></span></button>';
   }
   function channelItemHTML(ch) {
@@ -1286,7 +1294,7 @@
     const mine = data.user && m.senderId === data.user.id;
     const key = mine ? 'me' : String(m.senderId);
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
-    const author = (!mine && chat.kind === 'group') ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + tagBadge(m.sender) : '') + '</span>' : '';
+    const author = (!mine && chat.kind === 'group') ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + botBadge(m.sender) + ' ' + tagBadge(m.sender) : '') + '</span>' : '';
     const ticks = (mine && chat.kind === 'direct') ? '<span class="ticks' + (seenByPeer(chat, m.id) ? ' read' : '') + '" title="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '" aria-label="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '">' + (seenByPeer(chat, m.id) ? '✓✓' : '✓') + '</span>' : '';
     html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + (m.attachment && m.attachment.kind === 'sticker' ? ' msg-sticker' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
       '<div class="bubble">' + author + (m.attachment ? attachmentHTML(m) : '') + (m.text ? '<span class="bubble-text">' + esc(m.text) + '</span>' : '') + '</div>' +
@@ -1318,7 +1326,7 @@
       : '';
     head.innerHTML = '<button type="button" class="icon-btn chat-back" data-action="hub-back" aria-label="К списку чатов">' + icon('back') + '</button>' +
       '<span class="chat-avatar' + (chat.kind === 'group' ? ' group' : '') + '" style="background:' + color + ';color:' + inkFor(color) + '" aria-hidden="true">' + chatAvatarInner(chat) + '</span>' +
-      '<div class="chat-meta"><h2>' + esc(title) + (chat.kind === 'direct' && chat.peer ? ' ' + tagBadge(chat.peer) : '') + '</h2><p' + (typingText ? ' class="typing"' : '') + '>' + (typingText ? '' : dot) + '<span>' + esc(typingText || chatSubtitle(chat)) + '</span></p></div>' +
+      '<div class="chat-meta"><h2>' + esc(title) + (chat.kind === 'direct' && chat.peer ? ' ' + botBadge(chat.peer) + ' ' + tagBadge(chat.peer) : '') + '</h2><p' + (typingText ? ' class="typing"' : '') + '>' + (typingText ? '' : dot) + '<span>' + esc(typingText || chatSubtitle(chat)) + '</span></p></div>' +
       '<div class="chat-actions">' + callBtns + '<button type="button" class="icon-btn" data-action="toggle-appbar" id="appbarBtn" aria-label="Команды чата" aria-expanded="' + (ui.appbar ? 'true' : 'false') + '" aria-controls="appbar">' + icon('more') + '</button></div>';
     if (keepHead) { const el = head.querySelector(keepHead); if (el) el.focus({ preventScroll: true }); }
 
@@ -1486,7 +1494,7 @@
     pane.setAttribute('aria-hidden', 'false');
     document.body.classList.add('pane-open');
     renderPane();
-    if (kind === 'settings') loadMyTags();
+    if (kind === 'settings') { loadMyTags(); loadBots(); }
     setTimeout(() => {
       if (ui.pane !== kind) return;
       if (kind === 'search') { const i = $('#searchInput'); if (i) i.focus(); }
@@ -1671,8 +1679,27 @@
       })() +
       '<section class="set-group" id="privacyGroup"><h3>Приватность</h3>' +
         '<div class="toggle-row"><div class="tl"><b>Скрыть меня из «Люди»</b><span>Другие пользователи не увидят вас в списке людей. Написать вам можно по ссылке-приглашению.</span></div>' + switchBtn('swHidden', 'toggle-hidden-people', !!u.hiddenFromPeople, 'Скрыть меня из раздела Люди') + '</div>' +
-        (!NATIVE ? '<p class="set-note">Отправка фото, видео, файлов и стикеров доступна только в приложениях Modern messenger для ПК и Android — в веб-версии она отключена.</p>' : '') +
+        (attachmentSendingEnabled()
+          ? '<p class="set-note">Фото, видео, файлы и стикеры загружаются в облако: ' + esc((data.cloud && data.cloud.label) || 'TeraBox') + '. В тестовом режиме файлы хранятся на сервере мессенджера (до ' + Math.round(((data.cloud && data.cloud.maxFileSize) || 10485760) / (1024 * 1024)) + ' МБ на файл).</p>'
+          : '<p class="set-note">Отправка фото, видео, файлов и стикеров сейчас недоступна: облачное хранилище не подключено.</p>') +
       '</section>' +
+      (function botsSection() {
+        const b = data.bots || { directory: [], mine: [], maxBots: 10 };
+        const botRow = (bot, own) => '<div class="toggle-row"><div class="tl"><b>' + esc(bot.name) + ' ' + botBadge({ isBot: true }) + '</b><span>#' + esc(bot.username) + (bot.description ? ' · ' + esc(bot.description) : '') + '</span></div>' +
+          '<button type="button" class="btn ghost" data-action="open-bot" data-user="' + bot.userId + '">Написать</button>' +
+          (own ? '<button type="button" class="btn ghost" data-action="delete-bot" data-id="' + bot.id + '">Удалить</button>' : '') + '</div>';
+        let html = '<section class="set-group" id="botsGroup"><h3>Боты</h3>' +
+          '<p class="set-note">Встроенный эхо-бот отвечает на сообщения и команды /start, /help. Своего бота можно подключить по Bot API (getUpdates / sendMessage) — токен показывается один раз после создания.</p>';
+        if ((b.directory || []).length) html += (b.directory || []).map((x) => botRow(x, false)).join('');
+        if ((b.mine || []).length) html += '<h4 class="res-head">Мои боты</h4>' + b.mine.map((x) => botRow(x, true)).join('');
+        html += '<p class="set-note">Новый бот: логин из латиницы, цифр и подчёркивания (3–20 символов), другие увидят его как #логин.</p>' +
+          '<div class="field"><input id="botUsername" type="text" maxlength="20" placeholder="Логин бота, например mybot" aria-label="Логин бота" autocomplete="off"></div>' +
+          '<div class="field"><input id="botName" type="text" maxlength="40" placeholder="Имя бота" aria-label="Имя бота" autocomplete="off"><button type="button" class="btn" data-action="create-bot">Создать бота</button></div>' +
+          '<div class="field"><input id="botDesc" type="text" maxlength="200" placeholder="Описание (необязательно)" aria-label="Описание бота" autocomplete="off"></div>' +
+          '<p class="field-err" id="botErr" role="alert"></p>';
+        if (ui.botToken) html += '<div class="share-preview"><b>Токен бота — сохраните, он показывается один раз</b><p style="word-break:break-all">' + esc(ui.botToken) + '</p><button type="button" class="btn" data-action="copy-bot-token">' + icon('copy') + 'Скопировать токен</button></div>';
+        return html + '</section>';
+      })() +
       '<section class="set-group"><h3>Цвет акцента</h3><div class="swatches">' + swatches + '</div>' +
         '<p class="set-note">Акцент меняет цвет плитки «Сообщения», кнопок, своих сообщений и активных элементов. Хранится в этом браузере.</p></section>' +
       '<section class="set-group"><h3>Тема</h3><div class="theme-row">' + themeCard('dark', 'Тёмная') + themeCard('light', 'Светлая') + '</div></section>' +
@@ -2561,6 +2588,43 @@
   async function openUserChat(userId) {
     try { await openChatWithUser(userId); }
     catch (err) { showToast({ title: 'Не удалось открыть чат', text: err.message }); }
+  }
+  /* ---------- Боты (настройки) ---------- */
+  async function loadBots() {
+    if (!data.user) return;
+    try {
+      const res = await api('GET', '/api/bots');
+      data.bots = { directory: res.directory || [], mine: res.mine || [], maxBots: res.maxBots || 10 };
+      data.bots.directory.concat(data.bots.mine).forEach((b) => upsertUser({ id: b.userId, username: b.username, displayName: b.name, isBot: true }));
+      if (ui.pane === 'settings') renderPane();
+    } catch (err) { /* необязательные данные */ }
+  }
+  async function createBot() {
+    if (ui.botBusy) return;
+    const username = cleanUsername(($('#botUsername') || {}).value || '');
+    const name = (($('#botName') || {}).value || '').trim();
+    const description = (($('#botDesc') || {}).value || '').trim();
+    const errEl = $('#botErr'); if (errEl) errEl.textContent = '';
+    ui.botBusy = true;
+    try {
+      const res = await api('POST', '/api/bots', { username, name, description });
+      if (res.user) upsertUser(res.user);
+      data.bots.mine = (data.bots.mine || []).concat([res.bot]);
+      ui.botToken = res.token || '';
+      renderPane();
+      showToast({ title: 'Бот создан', text: 'Логин #' + res.bot.username + '. Токен показан в настройках — сохраните его, он показывается один раз.' });
+    } catch (err) {
+      if (errEl) errEl.textContent = err.message;
+      showToast({ title: 'Не удалось создать бота', text: err.message });
+    } finally { ui.botBusy = false; }
+  }
+  async function deleteBot(id) {
+    try {
+      await api('DELETE', '/api/bots/' + id);
+      data.bots.mine = (data.bots.mine || []).filter((b) => b.id !== id);
+      renderPane();
+      showToast({ title: 'Бот удалён', text: 'Бот и его сообщения удалены.' });
+    } catch (err) { showToast({ title: 'Не удалось удалить бота', text: err.message }); }
   }
   function copyInvite() {
     const me = data.user; if (!me) return;
@@ -3605,7 +3669,8 @@
     else if (kind === 'video') ph = '<span class="attach-ph">' + icon('video') + '<span>Видео · ' + fmtBytes(size) + '</span></span>';
     else if (kind === 'sticker') ph = '<span class="attach-ph">Загрузка стикера…</span>';
     else ph = '<span class="attach-ph"><span class="attach-ic" aria-hidden="true">' + icon('attach') + '</span><span class="attach-info"><b>' + esc(name) + '</b><span>' + fmtBytes(size) + ' · загрузка…</span></span></span>';
-    return '<div class="attach attach-' + kind + ' is-loading" data-attach="' + esc(String(a.id)) + '" data-kind="' + kind + '" data-sender="' + esc(String(m.senderId || '')) + '" data-name="' + esc(name) + '" data-mime="' + esc(String(a.mime || '')) + '" data-size="' + size + '">' + ph + '</div>';
+    const cloudId = Number(a.cloudId) || 0;
+    return '<div class="attach attach-' + kind + ' is-loading" data-attach="' + esc(String(a.id)) + '" data-kind="' + kind + '" data-sender="' + esc(String(m.senderId || '')) + '" data-name="' + esc(name) + '" data-mime="' + esc(String(a.mime || '')) + '" data-size="' + size + '" data-cloud="' + cloudId + '">' + ph + '</div>';
   }
   function paintAttachment(el, id, url) {
     const src = url || blobUrls.get(id); if (!src) return;
@@ -3651,6 +3716,8 @@
         return;
       }
     } catch (e) { /* хранилище недоступно — попробуем получить по сети */ }
+    const cloudId = Number(el.dataset.cloud) || 0;
+    if (cloudId) { await downloadCloudAttachment(el, id, cloudId); return; }
     if (data.user && senderId === data.user.id) { attachmentError(el, 'Файл не найден в локальном хранилище этого устройства'); return; }
     if (!senderId) { attachmentError(el, 'Файл недоступен'); return; }
     el.classList.add('is-loading');
@@ -3941,9 +4008,46 @@
   }
 
   /* ---------- Отправка файлов, фото, видео и стикеров ---------- */
-  // Отправка вложений доступна только в нативных приложениях (ПК / Android): там файлы хранятся
-  // локально на устройстве. В веб-версии она отключена — кнопки вложений скрываются при запуске.
-  function attachmentSendingEnabled() { return NATIVE; }
+  // Вложения отправляются в облачное хранилище (TeraBox-совместимый адаптер, тестовый режим):
+  // байты загружаются на сервер по /api/cloud/files, получатель скачивает их по cloudId.
+  function attachmentSendingEnabled() { return NATIVE || !!(data.cloud && data.cloud.enabled); }
+  async function uploadCloudFile(file, kind, name) {
+    const q = '?name=' + encodeURIComponent(name) + '&kind=' + encodeURIComponent(kind);
+    const headers = { 'Content-Type': file.type || (kind === 'image' || kind === 'sticker' ? 'image/png' : kind === 'video' ? 'video/mp4' : 'application/octet-stream') };
+    if (NATIVE) { const t = authToken(); if (t) headers.Authorization = 'Bearer ' + t; }
+    let res;
+    try { res = await fetch(apiUrl('/api/cloud/files' + q), { method: 'POST', credentials: NATIVE ? 'omit' : 'same-origin', headers, body: file }); }
+    catch (e) { throw new Error('Не удалось связаться с сервером. Проверьте подключение к интернету.'); }
+    let json = null;
+    try { json = await res.json(); } catch (e) { /* не JSON */ }
+    if (!res.ok) throw new Error((json && json.error && json.error.message) || ('Не удалось загрузить файл в облако (' + res.status + ').'));
+    if (!json || !json.file) throw new Error('Сервер не вернул информацию о загруженном файле.');
+    return json.file;
+  }
+  async function downloadCloudAttachment(el, id, cloudId) {
+    const meta = { id, kind: el.dataset.kind || 'file', name: el.dataset.name || 'файл', mime: el.dataset.mime || '', size: Number(el.dataset.size) || 0, cloudId };
+    el.classList.add('is-loading');
+    try {
+      const headers = {};
+      if (NATIVE) { const t = authToken(); if (t) headers.Authorization = 'Bearer ' + t; }
+      let res;
+      try { res = await fetch(apiUrl('/api/cloud/files/' + cloudId), { credentials: NATIVE ? 'omit' : 'same-origin', headers }); }
+      catch (e) { throw new Error('Не удалось связаться с сервером. Проверьте подключение к интернету.'); }
+      if (!res.ok) {
+        let msg = 'Не удалось скачать файл из облака (' + res.status + ').';
+        try { const j = await res.json(); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) { /* не JSON */ }
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      const fullMeta = Object.assign({}, meta, { mime: meta.mime || blob.type || 'application/octet-stream' });
+      try { await blobStore.put(id, blob, fullMeta); } catch (e) { /* кэш недоступен — покажем из памяти */ }
+      const old = blobUrls.get(id); if (old) { try { URL.revokeObjectURL(old); } catch (e) { /* нет */ } }
+      blobUrls.set(id, URL.createObjectURL(blob));
+      paintBlobNodes(id);
+    } catch (err) {
+      attachmentError(el, (err && err.message) || 'Не удалось скачать файл из облака');
+    }
+  }
   let attachTarget = null;
   function pickAttachment(ctx, asSticker) {
     if (!attachmentSendingEnabled()) return;
@@ -3961,8 +4065,8 @@
     inp.click();
   }
   function syncAttachmentButtons() {
-    if (attachmentSendingEnabled()) return;
-    $$('.attach-btn').forEach((el) => { el.hidden = true; el.remove(); });
+    const on = attachmentSendingEnabled();
+    $$('.attach-btn').forEach((el) => { el.hidden = !on; });
   }
   async function onAttachPicked(e) {
     const inp = e.target;
@@ -3977,18 +4081,30 @@
     const kind = attachmentKind(file, tgt.sticker);
     if (!kind) { showToast({ title: 'Стикер должен быть картинкой', text: 'Выберите PNG, JPG, WebP или GIF.' }); return; }
     if (!file.size) { showToast({ title: 'Пустой файл', text: 'Выберите другой файл.' }); return; }
-    if (file.size > ATTACH_LIMIT) { showToast({ title: 'Файл слишком большой', text: 'Максимум 2 ГБ — файлы передаются напрямую с вашего устройства.' }); return; }
+    const cloud = data.cloud && data.cloud.enabled ? data.cloud : null;
+    const limit = cloud ? cloud.maxFileSize : ATTACH_LIMIT;
+    if (file.size > limit) {
+      const mb = Math.max(1, Math.round(limit / (1024 * 1024)));
+      showToast({ title: 'Файл слишком большой', text: cloud ? ('Максимум ' + mb + ' МБ — файл загружается в облако ' + cloud.label + '.') : 'Максимум 2 ГБ — файлы передаются напрямую с вашего устройства.' });
+      return;
+    }
     if (tgt.ctx === 'chat' && !activeChat()) { showToast({ title: 'Откройте чат', text: 'Выберите чат, в который отправить файл.' }); return; }
     const id = newBlobId();
     const name = (file.name || (kind === 'sticker' ? 'Стикер' : 'Файл')).slice(0, 140);
     const mime = String(file.type || (kind === 'sticker' || kind === 'image' ? 'image/png' : kind === 'video' ? 'video/mp4' : 'application/octet-stream')).slice(0, 100);
     const meta = { id, kind, name, size: file.size, mime };
+    if (cloud) {
+      let uploaded = null;
+      try { uploaded = await uploadCloudFile(file, kind, name); }
+      catch (err) { showToast({ title: 'Не удалось загрузить файл в облако', text: err.message }); return; }
+      meta.cloudId = uploaded.cloudId;
+      meta.mime = uploaded.mime || mime;
+    }
     try {
       await blobStore.put(id, file, meta);
       if (!blobUrls.has(id)) blobUrls.set(id, URL.createObjectURL(file));
     } catch (err) {
-      showToast({ title: 'Не удалось сохранить файл локально', text: 'Проверьте свободное место на устройстве.' });
-      return;
+      if (!cloud) { showToast({ title: 'Не удалось сохранить файл локально', text: 'Проверьте свободное место на устройстве.' }); return; }
     }
     let ok = false;
     if (tgt.ctx === 'channel') ok = await sendChannelPost(meta);
@@ -4024,6 +4140,14 @@
       }
       case 'open-chat': openChat(Number(t.dataset.id)); break;
       case 'open-user': openUserChat(Number(t.dataset.id)); break;
+      case 'open-bot': closePane(); openUserChat(Number(t.dataset.user)); break;
+      case 'create-bot': createBot(); break;
+      case 'delete-bot': deleteBot(Number(t.dataset.id)); break;
+      case 'copy-bot-token': {
+        const tok = ui.botToken || '';
+        copyText(tok).then((ok) => showToast({ title: ok ? 'Токен скопирован' : 'Не удалось скопировать', text: ok ? 'Передайте его только своему боту.' : tok }));
+        break;
+      }
       case 'to-people': showScreen('people'); break;
       case 'to-channels': showScreen('channels'); break;
       case 'to-communities': showScreen('communities'); break;

@@ -30,6 +30,7 @@ function createRepo(db) {
       tagServerId: row.tag_server_id ?? null,
       tagEnabled: row.tag_enabled !== undefined ? !!row.tag_enabled : true,
       hiddenFromPeople: !!row.hidden_from_people,
+      isBot: !!row.is_bot,
       createdAt: iso(row.created_at), lastSeenAt: iso(row.last_seen_at)
     };
   }
@@ -48,7 +49,7 @@ function createRepo(db) {
     return {
       id: row.id, chatId: row.chat_id ?? null, senderId: row.sender_id, text: row.text, createdAt: iso(row.created_at),
       attachment: parseAttachment(row.attachment),
-      sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id), tag: row.sender_tag || null }
+      sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id), tag: row.sender_tag || null, isBot: !!row.sender_is_bot }
     };
   }
 
@@ -69,13 +70,13 @@ function createRepo(db) {
 
   async function findByUsername(usernameLc) {
     const r = await db.query(
-      'select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, u.hidden_from_people, ' + tagSql('u') + ' as user_tag, u.password_hash, u.created_at, u.last_seen_at from users u where u.username_lc = $1',
+      'select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, u.hidden_from_people, u.is_bot, ' + tagSql('u') + ' as user_tag, u.password_hash, u.created_at, u.last_seen_at from users u where u.username_lc = $1',
       [usernameLc]);
     return r.rows[0] || null;
   }
 
   async function getUserById(id) {
-    const r = await db.query('select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, u.hidden_from_people, ' + tagSql('u') + ' as user_tag, u.created_at, u.last_seen_at from users u where u.id = $1', [id]);
+    const r = await db.query('select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, u.hidden_from_people, u.is_bot, ' + tagSql('u') + ' as user_tag, u.created_at, u.last_seen_at from users u where u.id = $1', [id]);
     return r.rows[0] || null;
   }
 
@@ -86,7 +87,7 @@ function createRepo(db) {
   }
 
   async function countUsers() {
-    const r = await db.query('select count(*)::int as n from users where banned_at is null and not hidden_from_people');
+    const r = await db.query('select count(*)::int as n from users where banned_at is null and not hidden_from_people and not is_bot');
     return r.rows[0].n;
   }
 
@@ -112,7 +113,7 @@ function createRepo(db) {
                  join chat_members mine on mine.chat_id = cm.chat_id and mine.user_id = $1
                 where cm.user_id = u.id limit 1) as direct_chat_id
          from users u
-        where u.id <> $1 and u.banned_at is null and not u.hidden_from_people and (u.username_lc like $2 or lower(u.display_name) like $2)
+        where u.id <> $1 and u.banned_at is null and not u.hidden_from_people and not u.is_bot and (u.username_lc like $2 or lower(u.display_name) like $2)
         order by (u.username_lc = $3) desc, u.username_lc
         limit 60`,
       [meId, pattern, needle]);
@@ -164,7 +165,7 @@ function createRepo(db) {
     if (!chatIds.length) return [];
     const r = await exec.query(
       `select cm.chat_id::int as chat_id, cm.user_id::int as user_id, cm.last_read_message_id::int as last_read,
-              u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at, ` + tagSql('u') + ` as user_tag
+              u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.last_seen_at, u.is_bot, ` + tagSql('u') + ` as user_tag
          from chat_members cm join users u on u.id = cm.user_id
         where cm.chat_id = any($1::int[])
         order by cm.joined_at, u.id`, [chatIds]);
@@ -174,7 +175,7 @@ function createRepo(db) {
   function serializeChat(row, memberRows, myId) {
     const members = memberRows.map((m) => ({
       id: m.user_id, username: m.username, displayName: m.display_name, color: m.color, avatarUrl: avatarUrl(m.avatar_id), lastSeenAt: iso(m.last_seen_at),
-      tag: m.user_tag || null,
+      tag: m.user_tag || null, isBot: !!m.is_bot,
       lastReadMessageId: m.last_read, online: !!isOnline(m.user_id)
     }));
     const mine = members.find((m) => m.id === myId);
@@ -191,7 +192,7 @@ function createRepo(db) {
     const chat = {
       id: row.id, kind: row.kind, title, avatarColor, avatarUrl: avatarUrl(row.avatar_id),
       communityId: row.community_id ?? null, communityTitle: row.community_title ?? null,
-      peer: peer ? { id: peer.id, username: peer.username, displayName: peer.displayName, color: peer.color, avatarUrl: peer.avatarUrl, online: peer.online, lastSeenAt: peer.lastSeenAt, tag: peer.tag } : null,
+      peer: peer ? { id: peer.id, username: peer.username, displayName: peer.displayName, color: peer.color, avatarUrl: peer.avatarUrl, online: peer.online, lastSeenAt: peer.lastSeenAt, tag: peer.tag, isBot: peer.isBot } : null,
       unread: row.unread || 0,
       lastReadMessageId: mine ? mine.lastReadMessageId : 0,
       peerLastReadMessageId: row.kind === 'direct' && peer ? peer.lastReadMessageId : null,
@@ -200,7 +201,7 @@ function createRepo(db) {
       createdAt: iso(row.created_at)
     };
     if (row.kind === 'group') {
-      chat.members = members.map((m) => ({ id: m.id, username: m.username, displayName: m.displayName, color: m.color, avatarUrl: m.avatarUrl, online: m.online, tag: m.tag }));
+      chat.members = members.map((m) => ({ id: m.id, username: m.username, displayName: m.displayName, color: m.color, avatarUrl: m.avatarUrl, online: m.online, tag: m.tag, isBot: !!m.isBot }));
       chat.isOwner = row.created_by === myId || (row.community_owner_id != null && row.community_owner_id === myId);
     }
     return chat;
@@ -286,7 +287,7 @@ function createRepo(db) {
   /* ---------- Сообщения чатов ---------- */
   const MESSAGE_SELECT =
     `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.attachment, m.created_at,
-            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ` + tagSql('u') + ` as sender_tag
+            u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, u.is_bot as sender_is_bot, ` + tagSql('u') + ` as sender_tag
        from messages m join users u on u.id = m.sender_id `;
 
   async function listMessages(chatId, opts) {
@@ -324,7 +325,7 @@ function createRepo(db) {
       await q.query(
         'update chat_members set last_read_message_id = greatest(last_read_message_id, $3) where chat_id = $1 and user_id = $2',
         [chatId, senderId, row.id]);
-      const u = await q.query('select u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, ' + tagSql('u') + ' as sender_tag from users u where u.id = $1', [senderId]);
+      const u = await q.query('select u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, u.is_bot as sender_is_bot, ' + tagSql('u') + ' as sender_tag from users u where u.id = $1', [senderId]);
       return toMessage(Object.assign({}, row, u.rows[0]));
     });
   }
@@ -889,7 +890,7 @@ function createRepo(db) {
   /* ---------- Админ-панель ---------- */
   async function adminStats() {
     const r = await db.query(
-      `select (select count(*)::int from users) as users,
+      `select (select count(*)::int from users where not is_bot) as users,
               (select count(*)::int from users where is_admin) as admins,
               (select count(*)::int from users where banned_at is not null) as banned,
               (select count(*)::int from chats) as chats,
@@ -909,7 +910,9 @@ function createRepo(db) {
     let where = '';
     if (q) {
       params.push('%' + escapeLike(q) + '%');
-      where = ' where (u.username_lc like $1 or lower(u.display_name) like $1)';
+      where = ' where not u.is_bot and (u.username_lc like $1 or lower(u.display_name) like $1)';
+    } else {
+      where = ' where not u.is_bot';
     }
     const r = await db.query(
       `select u.id::int as id, u.username, u.display_name, u.color, u.avatar_id::int as avatar_id, u.is_admin, u.banned_at, u.tag_server_id::int as tag_server_id, u.tag_enabled, ` + tagSql('u') + ` as user_tag, u.created_at, u.last_seen_at,
@@ -1011,8 +1014,90 @@ function createRepo(db) {
     return r.rows.map((row) => row.token);
   }
 
+  /* ---------- Боты ---------- */
+  function botToPublic(row) {
+    return {
+      id: row.id, userId: row.user_id, ownerId: row.owner_id ?? null,
+      username: row.username, name: row.name, description: row.description || '',
+      builtin: !!row.builtin, tokenPrefix: row.token_prefix || null,
+      createdAt: iso(row.created_at)
+    };
+  }
+  const BOT_SELECT = `select b.id::int as id, b.user_id::int as user_id, b.owner_id::int as owner_id, b.username, b.name, b.description, b.builtin, b.token_prefix, b.token_hash, b.created_at from bots b `;
+
+  async function createBot({ ownerId, username, displayName, description, tokenHash, tokenPrefix, builtin }) {
+    const lc = normUsername(username);
+    return db.tx(async (q) => {
+      const ins = await q.query(
+        'insert into users (username, username_lc, display_name, password_hash, is_bot, hidden_from_people) values ($1, $2, $3, $4, true, true) returning id::int as id',
+        [username, lc, displayName, 'bot:' + crypto.randomBytes(24).toString('hex')]);
+      const userId = ins.rows[0].id;
+      await q.query('update users set color = $2 where id = $1', [userId, COLORS[userId % COLORS.length]]);
+      const b = await q.query(
+        'insert into bots (user_id, owner_id, username, name, description, token_hash, token_prefix, builtin) values ($1, $2, $3, $4, $5, $6, $7, $8) returning id::int as id, user_id::int as user_id, owner_id::int as owner_id, username, name, description, builtin, token_prefix, created_at',
+        [userId, ownerId || null, username, displayName, description || '', tokenHash, tokenPrefix, !!builtin]);
+      return botToPublic(b.rows[0]);
+    });
+  }
+
+  async function findBotByTokenHash(hash) {
+    const r = await db.query(BOT_SELECT + 'where b.token_hash = $1', [hash]);
+    return r.rows[0] ? botToPublic(r.rows[0]) : null;
+  }
+  async function findBotByUserId(userId) {
+    const r = await db.query(BOT_SELECT + 'where b.user_id = $1', [userId]);
+    return r.rows[0] ? botToPublic(r.rows[0]) : null;
+  }
+  async function findBotByUsername(usernameLc) {
+    const r = await db.query(BOT_SELECT + 'where b.username = $1', [usernameLc]);
+    return r.rows[0] ? botToPublic(r.rows[0]) : null;
+  }
+  async function getBotById(id) {
+    const r = await db.query(BOT_SELECT + 'where b.id = $1', [id]);
+    return r.rows[0] ? botToPublic(r.rows[0]) : null;
+  }
+  async function listBotsFor(ownerId) {
+    const r = await db.query(BOT_SELECT + 'where b.builtin or b.owner_id = $1 order by b.builtin desc, b.id asc', [ownerId]);
+    return r.rows.map(botToPublic);
+  }
+  async function countOwnedBots(ownerId) {
+    const r = await db.query('select count(*)::int as n from bots where owner_id = $1 and not builtin', [ownerId]);
+    return r.rows[0].n;
+  }
+  async function deleteBot(id) {
+    const r = await db.query('delete from users u using bots b where b.user_id = u.id and b.id = $1 returning b.id as id', [id]);
+    return r.rowCount > 0;
+  }
+  async function enqueueBotUpdate(botId, payload) {
+    const r = await db.query('insert into bot_updates (bot_id, payload) values ($1, $2) returning id::int as id', [botId, JSON.stringify(payload)]);
+    return r.rows[0].id;
+  }
+  async function getBotUpdates(botId, offset, limit) {
+    const lim = Math.max(1, Math.min(100, Number(limit) || 50));
+    const off = Math.max(0, Number(offset) || 0);
+    const r = await db.query('select id::int as id, payload from bot_updates where bot_id = $1 and id > $2 order by id asc limit $3', [botId, off, lim]);
+    return r.rows.map((row) => {
+      let payload = {};
+      try { payload = JSON.parse(row.payload); } catch (_) { payload = {}; }
+      return Object.assign({ update_id: row.id }, payload);
+    });
+  }
+  async function pruneBotUpdates(botId, upToId) {
+    await db.query('delete from bot_updates where bot_id = $1 and id <= $2', [botId, upToId]);
+  }
+  async function chatBotMembers(chatId) {
+    const r = await db.query(BOT_SELECT + 'join chat_members cm on cm.user_id = b.user_id where cm.chat_id = $1 order by b.id', [chatId]);
+    return r.rows.map(botToPublic);
+  }
+  async function getChatInfo(chatId) {
+    const r = await db.query('select id::int as id, kind, title from chats where id = $1', [chatId]);
+    return r.rows[0] || null;
+  }
+
   return {
     setPresence(fn) { isOnline = fn; },
+    createBot, findBotByTokenHash, findBotByUserId, findBotByUsername, getBotById, listBotsFor, countOwnedBots, deleteBot,
+    enqueueBotUpdate, getBotUpdates, pruneBotUpdates, chatBotMembers, getChatInfo,
     savePushToken, deletePushToken, deletePushTokens, pushTokensForUsers,
     toUser, toMessage,
     createUser, findByUsername, getUserById, existingUserIds, countUsers, updateProfile, listUsers,
