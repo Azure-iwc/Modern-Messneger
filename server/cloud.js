@@ -71,6 +71,47 @@ function sanitizeExt(name, mime) {
   return MIME_EXT[mime] || '';
 }
 
+// Достаём jsToken и bdstoken из HTML страницы TeraBox (/main): в ней есть встроенный скрипт
+//   "jsToken":"function%20fn%28a%29%7Bwindow.jsToken%20%3D%20a%7D%3Bfn%28%22<токен>%22%29"
+// Это настоящий jsToken для API (cookie jstoken2 для precreate не подходит — TeraBox отвечает "need verify").
+function extractTeraboxTokens(html) {
+  const src = String(html || '');
+  let jsToken = '';
+  const m = /"jsToken"\s*:\s*"([^"]+)"/.exec(src);
+  if (m) {
+    let dec = m[1];
+    try { dec = decodeURIComponent(m[1]); } catch (_) { /* оставляем как есть */ }
+    const fm = /fn\(\s*["']([^"']+)["']/.exec(dec);
+    if (fm) jsToken = fm[1];
+  }
+  const bt = /"bdstoken"\s*:\s*"([^"]+)"/.exec(src);
+  return { jsToken, bdstoken: bt ? bt[1] : '' };
+}
+
+const TB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TB_SESSION_TTL_MS = 10 * 60 * 1000;
+
+// Подпись ссылки скачивания TeraBox (алгоритм из terabox-upload-tool, MIT).
+function tbGenerateSign(s1, s2) {
+  try {
+    const p = new Uint8Array(256), a = new Uint8Array(256), result = [];
+    for (let i = 0; i < 256; i++) { a[i] = s1.charCodeAt(i % s1.length); p[i] = i; }
+    let j = 0;
+    for (let i = 0; i < 256; i++) {
+      j = (j + p[i] + a[i]) % 256;
+      const tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+    }
+    let i = 0; j = 0;
+    for (let q = 0; q < s2.length; q++) {
+      i = (i + 1) % 256;
+      j = (j + p[i]) % 256;
+      const tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+      result.push(s2.charCodeAt(q) ^ p[(p[i] + p[j]) % 256]);
+    }
+    return Buffer.from(result).toString('base64');
+  } catch (_) { return null; }
+}
+
 function createCloud({ db, options }) {
   options = options || {};
   const remoteDir = String(options.dir || process.env.TERABOX_DIR || '/modern-messenger').replace(/\/+$/, '') || '/modern-messenger';
@@ -82,21 +123,74 @@ function createCloud({ db, options }) {
     browserId: process.env.TERABOX_BROWSER_ID || ''
   };
   const fetchFn = options.fetch || global.fetch;
-  let uploader = options.teraboxUploader || null;
+  const uploaderFactory = options.uploaderFactory || null;
+  const injectedUploader = options.teraboxUploader || null;
+  let uploader = injectedUploader;
+  let uploaderAt = 0;
+  let lastCreds = null;
   let initError = null;
-  if (!uploader && tbCreds.ndus && tbCreds.jsToken) {
-    try {
-      const TeraboxUploader = require('terabox-upload-tool');
-      uploader = new TeraboxUploader({
-        ndus: tbCreds.ndus, jsToken: tbCreds.jsToken, appId: tbCreds.appId || '250528',
-        bdstoken: tbCreds.bdstoken || '', browserId: tbCreds.browserId || ''
-      });
-    } catch (err) {
-      initError = err;
-      console.error('[cloud] TeraBox: не удалось инициализировать terabox-upload-tool:', (err && err.message) || err);
+  // TeraBox включается, если задан TERABOX_NDUS (и/или передан готовый загрузчик в тестах).
+  // jsToken не обязателен: при необходимости он получается со страницы /main по куки ndus.
+  const teraboxOn = !!(injectedUploader || tbCreds.ndus);
+
+  async function ensureUploader(force) {
+    if (injectedUploader) return injectedUploader;
+    if (!teraboxOn) throw httpError(503, 'storage_unavailable', 'TeraBox не настроен на сервере.');
+    if (uploader && !force && (Date.now() - uploaderAt) < TB_SESSION_TTL_MS) return uploader;
+    let jsToken = tbCreds.jsToken || '';
+    let bdstoken = tbCreds.bdstoken || '';
+    if (!jsToken || force) {
+      const cookieParts = ['ndus=' + tbCreds.ndus, 'lang=ru'];
+      if (tbCreds.browserid) cookieParts.push('browserid=' + tbCreds.browserid);
+      let html = '';
+      try {
+        const res = await fetchFn('https://www.terabox.com/main?category=all', {
+          headers: { 'User-Agent': TB_UA, Cookie: cookieParts.join('; '), 'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8', Accept: 'text/html,application/xhtml+xml' }
+        });
+        if (res && res.ok) html = await res.text();
+      } catch (err) { initError = err; }
+      const tk = extractTeraboxTokens(html);
+      if (!tk.jsToken) {
+        initError = new Error('jsToken не найден на странице TeraBox');
+        throw httpError(502, 'storage_error', 'TeraBox: не удалось получить jsToken — проверьте TERABOX_NDUS (куки аккаунта TeraBox).');
+      }
+      jsToken = tk.jsToken;
+      if (tk.bdstoken) bdstoken = tk.bdstoken;
+    }
+    const creds = {
+      ndus: tbCreds.ndus, jsToken, appId: tbCreds.appId || '250528',
+      bdstoken: bdstoken || '', browserId: tbCreds.browserId || ''
+    };
+    lastCreds = creds;
+    if (uploaderFactory) {
+      uploader = uploaderFactory(creds);
+    } else {
+      let TeraboxUploader;
+      try { TeraboxUploader = require('terabox-upload-tool'); }
+      catch (err) {
+        initError = err;
+        throw httpError(503, 'storage_unavailable', 'TeraBox: не установлен пакет terabox-upload-tool.');
+      }
+      uploader = new TeraboxUploader(creds);
+    }
+    uploaderAt = Date.now();
+    return uploader;
+  }
+
+  function isVerifyError(res) {
+    const m = res && res.message ? (typeof res.message === 'string' ? res.message : JSON.stringify(res.message)) : '';
+    return /need verify|verify|jstoken|token/i.test(m);
+  }
+
+  async function withUploader(fn) {
+    let up = await ensureUploader(false);
+    try { return await fn(up); }
+    catch (err) {
+      if (!isVerifyError(err)) throw err;
+      up = await ensureUploader(true);
+      return await fn(up);
     }
   }
-  const teraboxOn = !!uploader;
   const maxFileSize = envMb('CLOUD_MAX_FILE_MB', 10) * 1024 * 1024;
   const quotaPerUser = envMb('CLOUD_QUOTA_MB', teraboxOn ? 2048 : 200) * 1024 * 1024;
   const retentionDays = envDays('CLOUD_RETENTION_DAYS', 30);
@@ -140,15 +234,16 @@ function createCloud({ db, options }) {
     return httpError(502, 'storage_error', 'TeraBox: не удалось ' + what + (m ? ' (' + m.slice(0, 200) + ')' : '') + '.');
   }
 
-  async function tbEnsureDir() {
+  async function tbEnsureDir(up) {
     if (remoteDirReady) return;
-    try { await uploader.createDirectory(remoteDir); } catch (_) { /* папка уже есть или ошибка проверится при загрузке */ }
+    try { await up.createDirectory(remoteDir); } catch (_) { /* папка уже есть или ошибка проверится при загрузке */ }
     remoteDirReady = true;
   }
 
   async function tbFindFsId(fsPath, fileName) {
     try {
-      const res = await uploader.fetchFileList(remoteDir);
+      const up = await ensureUploader(false);
+      const res = await up.fetchFileList(remoteDir);
       if (!res || !res.success) return null;
       const list = (res.data && res.data.list) || [];
       const hit = list.find((x) => x && (x.path === fsPath || (fileName && x.server_filename === fileName)));
@@ -165,14 +260,16 @@ function createCloud({ db, options }) {
     const tmp = path.join(tmpDir, remoteName);
     fs.writeFileSync(tmp, buf);
     try {
-      await tbEnsureDir();
-      const res = await uploader.uploadFile(tmp, null, remoteDir);
-      if (!res || !res.success) throw tbErr(res, 'загрузить файл');
-      const details = res.fileDetails || {};
-      const fsPath = details.path || (remoteDir + '/' + remoteName);
-      let fsId = details.fs_id != null ? String(details.fs_id) : null;
-      if (!fsId) fsId = await tbFindFsId(fsPath, remoteName);
-      return { remoteKey: fsPath, remoteId: fsId };
+      return await withUploader(async (up) => {
+        await tbEnsureDir(up);
+        const res = await up.uploadFile(tmp, null, remoteDir);
+        if (!res || !res.success) throw tbErr(res, 'загрузить файл');
+        const details = res.fileDetails || {};
+        const fsPath = details.path || (remoteDir + '/' + remoteName);
+        let fsId = details.fs_id != null ? String(details.fs_id) : null;
+        if (!fsId) fsId = await tbFindFsId(fsPath, remoteName);
+        return { remoteKey: fsPath, remoteId: fsId };
+      });
     } finally {
       try { fs.unlinkSync(tmp); } catch (_) { /* уже удалён */ }
       try { fs.rmdirSync(tmpDir); } catch (_) { /* папка уже удалена */ }
@@ -229,6 +326,44 @@ function createCloud({ db, options }) {
     return r.rows[0] || null;
   }
 
+  // Ссылка на скачивание для TeraBox: home/info → sign → /api/download → dlink.
+  // Используем www.terabox.com (у библиотеки downloadFile зашит 1024terabox.com, который отдаёт пустые данные).
+  async function tbGetDownloadLink(fsId, retried) {
+    let jsToken = (lastCreds && lastCreds.jsToken) || tbCreds.jsToken || '';
+    if (!jsToken) { await ensureUploader(false); jsToken = (lastCreds && lastCreds.jsToken) || ''; }
+    const cookie = 'ndus=' + tbCreds.ndus + '; lang=ru' + (tbCreds.browserId ? '; browserid=' + tbCreds.browserId : '');
+    const headers = { 'User-Agent': TB_UA, Cookie: cookie, Accept: 'application/json', Referer: 'https://www.terabox.com/main?category=all' };
+    let j1 = null;
+    try {
+      const r1 = await fetchFn('https://www.terabox.com/api/home/info?app_id=250528&web=1&channel=dubox&clienttype=0', { headers });
+      if (r1 && r1.ok) j1 = await r1.json();
+    } catch (_) { j1 = null; }
+    const d = j1 && j1.data;
+    if (!d || !d.sign1 || !d.sign3 || !d.timestamp) throw httpError(502, 'storage_error', 'TeraBox: не удалось получить подпись для скачивания.');
+    const sign = tbGenerateSign(d.sign3, d.sign1);
+    if (!sign) throw httpError(502, 'storage_error', 'TeraBox: ошибка подписи ссылки.');
+    const params = new URLSearchParams({
+      app_id: tbCreds.appId || '250528', web: '1', channel: 'dubox', clienttype: '0',
+      jsToken: jsToken || '', 'dp-logid': crypto.randomBytes(10).toString('hex').toUpperCase(),
+      fidlist: '[' + String(fsId) + ']', type: 'dlink', vip: '2', sign, timestamp: String(d.timestamp), need_speed: '0'
+    });
+    let j2 = null;
+    try {
+      const r2 = await fetchFn('https://www.terabox.com/api/download?' + params.toString(), { headers });
+      if (r2 && r2.ok) j2 = await r2.json();
+    } catch (_) { j2 = null; }
+    const link = j2 && (Array.isArray(j2.dlink) ? (j2.dlink[0] && j2.dlink[0].dlink) : j2.dlink);
+    if (!link) {
+      const msg = (j2 && (j2.errmsg || j2.show_msg)) || 'нет ссылки';
+      if (!retried && /need verify|verify|jstoken|token/i.test(String(msg))) {
+        try { await ensureUploader(true); } catch (_) { /* повторим ещё раз и вернём ошибку */ }
+        return tbGetDownloadLink(fsId, true);
+      }
+      throw httpError(502, 'storage_error', 'TeraBox: не удалось получить ссылку на скачивание (' + String(msg).slice(0, 120) + ').');
+    }
+    return link;
+  }
+
   async function data(id) {
     const r = await db.query('select storage, remote_key, remote_id, mime, name, data from cloud_files where id = $1', [id]);
     const rowData = r.rows[0];
@@ -241,13 +376,10 @@ function createCloud({ db, options }) {
         if (fsId) await db.query('update cloud_files set remote_id = $2 where id = $1', [id, fsId]);
       }
       if (!fsId) throw httpError(502, 'storage_error', 'TeraBox: файл не найден в облаке.');
-      let dl;
-      try { dl = await uploader.downloadFile(fsId); }
-      catch (err) { throw httpError(502, 'storage_error', 'TeraBox: ошибка получения ссылки — ' + ((err && err.message) || 'неизвестная ошибка')); }
-      if (!dl || !dl.success || !dl.downloadLink) throw tbErr(dl, 'получить ссылку на скачивание');
+      const link = await tbGetDownloadLink(fsId, false);
       let res;
       try {
-        res = await fetchFn(dl.downloadLink, { headers: { 'User-Agent': 'Mozilla/5.0', Cookie: 'ndus=' + tbCreds.ndus } });
+        res = await fetchFn(link, { headers: { 'User-Agent': TB_UA, Cookie: 'ndus=' + tbCreds.ndus } });
       } catch (err) { throw httpError(502, 'storage_error', 'TeraBox: не удалось скачать файл.'); }
       if (!res || !res.ok) throw httpError(502, 'storage_error', 'TeraBox: сервер хранения вернул ошибку ' + (res ? res.status : ''));
       const buf = Buffer.from(await res.arrayBuffer());
@@ -261,7 +393,7 @@ function createCloud({ db, options }) {
     const rowR = r.rows[0];
     if (!rowR) return false;
     if (rowR.storage === 'terabox' && teraboxOn && rowR.remote_key) {
-      try { await uploader.deleteFiles([rowR.remote_key]); }
+      try { const up = await ensureUploader(false); await up.deleteFiles([rowR.remote_key]); }
       catch (err) { console.error('[cloud] TeraBox: не удалось удалить файл из облака:', (err && err.message) || err); }
     }
     const del = await db.query('delete from cloud_files where id = $1 and owner_id = $2 returning id', [id, ownerId]);
@@ -320,4 +452,4 @@ function createCloud({ db, options }) {
   return { info, put, row, data, remove, list, canAccess, usage, cleanup, maxFileSize, quotaPerUser };
 }
 
-module.exports = { createCloud, detectImageMime, detectVideoMime, KINDS };
+module.exports = { createCloud, detectImageMime, detectVideoMime, KINDS, extractTeraboxTokens };
