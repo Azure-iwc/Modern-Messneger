@@ -9,6 +9,7 @@ const { COLORS, ADMIN_LOGINS } = require('./repo');
 const { createFcm } = require('./fcm');
 const { createCloud } = require('./cloud');
 const { createBots, hashToken, newToken } = require('./bots');
+const { normalizeScenario } = require('./bot-scenario');
 
 const USERNAME_RE = /^[a-z0-9_]{3,20}$/;
 const MAX_MESSAGE = 4000;
@@ -347,6 +348,19 @@ function createApp({ db, repo, hub, fcm }) {
     }
     const user = await repo.getUserById(bot.userId);
     res.status(201).json({ bot, token, user: user ? publicUser(user) : null });
+  }));
+  api.put('/bots/:id/scenario', auth.requireAuth, ah(async (req, res) => {
+    const id = toId(req.params.id);
+    const bot = id ? await repo.getBotById(id) : null;
+    if (!bot) return fail(res, 404, 'not_found', 'Бот не найден.');
+    if (bot.builtin) return fail(res, 403, 'forbidden', 'Сценарий встроенного бота изменить нельзя.');
+    if (bot.ownerId !== req.user.id && !req.user.is_admin) return fail(res, 403, 'forbidden', 'Изменить сценарий может только владелец бота.');
+    const body = req.body || {};
+    const input = body && Object.prototype.hasOwnProperty.call(body, 'scenario') ? body.scenario : body;
+    const checked = normalizeScenario(input);
+    if (!checked.ok) return fail(res, 400, 'validation', checked.error || 'Некорректный сценарий бота.', 'scenario');
+    const updated = await repo.updateBotScenario(id, checked.scenario);
+    res.json({ ok: true, bot: updated });
   }));
   api.delete('/bots/:id', auth.requireAuth, ah(async (req, res) => {
     const id = toId(req.params.id);

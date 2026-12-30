@@ -3,6 +3,7 @@
 // Бот — это пользователь с флагом is_bot и записью в таблице bots.
 
 const crypto = require('node:crypto');
+const { normalizeScenario, parseScenario, evalCondition, formatBotText } = require('./bot-scenario');
 
 const BUILTIN_USERNAME = 'echobot';
 const BUILTIN_FALLBACK_USERNAME = 'mm_echobot';
@@ -82,8 +83,8 @@ function createBots({ db, repo, hub, deliverPush }) {
     return ids;
   }
 
-  async function sendAsBot(bot, chatId, text, attachment) {
-    const message = await repo.insertMessage(chatId, bot.userId, text, attachment || null);
+  async function sendAsBot(bot, chatId, text, attachment, buttons) {
+    const message = await repo.insertMessage(chatId, bot.userId, text, attachment || null, buttons || null);
     await broadcastMessage(chatId, message, bot.name, bot.userId);
     return message;
   }
@@ -91,6 +92,100 @@ function createBots({ db, repo, hub, deliverPush }) {
   async function handleBuiltin(bot, chatId, message) {
     const reply = builtinReply(message);
     await sendAsBot(bot, chatId, reply, null);
+  }
+
+  function scenarioOf(bot) {
+    if (!bot || !bot.scenario) return null;
+    const raw = parseScenario(bot.scenario);
+    const checked = normalizeScenario(raw);
+    return checked.ok && checked.scenario.enabled && checked.scenario.steps.length ? checked.scenario : null;
+  }
+
+  // Конструктор ботов: сценарий выполняется в личном чате с ботом.
+  // Шаги: start → message (с кнопками или без) → question → condition → goto → stop.
+  async function runScenario(bot, chatId, message, chatInfo) {
+    if (!chatInfo || chatInfo.kind !== 'direct') return;
+    const scenario = scenarioOf(bot);
+    if (!scenario) return;
+    const byId = new Map(scenario.steps.map((step) => [step.id, step]));
+    const userId = message.senderId;
+    const text = String(message.text || '').trim();
+    const cmd = text.split(/\s+/)[0].toLowerCase();
+    let session = null;
+    try { session = await repo.getBotSession(bot.id, userId, chatId); } catch (_) { session = null; }
+    let vars = session ? Object.assign({}, session.vars || {}) : {};
+    let currentId = '';
+    let pendingStep = null;
+
+    if (cmd === '/start' || !session || !byId.has(session.stepId)) {
+      if (session) { try { await repo.deleteBotSession(bot.id, userId, chatId); } catch (_) { /* не критично */ } }
+      vars = {};
+      currentId = scenario.startStepId || '';
+    } else {
+      pendingStep = byId.get(session.stepId) || null;
+      if (pendingStep && pendingStep.type === 'question') {
+        vars[pendingStep.variable || 'answer'] = text;
+        currentId = pendingStep.next || '';
+      } else if (pendingStep && pendingStep.type === 'message' && Array.isArray(pendingStep.buttons) && pendingStep.buttons.length) {
+        const hit = pendingStep.buttons.find((button) => String(button.text || '').trim().toLowerCase() === text.toLowerCase());
+        if (hit) {
+          currentId = hit.next || '';
+        } else {
+          // Пользователь написал текст вместо кнопки — ещё раз показываем варианты.
+          await sendAsBot(bot, chatId, formatBotText(pendingStep.text || '', vars), null, pendingStep.buttons.map((button) => ({ text: formatBotText(button.text, vars) })));
+          await repo.saveBotSession(bot.id, userId, chatId, pendingStep.id, vars);
+          return;
+        }
+      } else {
+        currentId = pendingStep && pendingStep.next ? pendingStep.next : '';
+      }
+    }
+
+    let guard = 0;
+    while (currentId && guard++ < 40) {
+      const step = byId.get(currentId);
+      if (!step) break;
+      if (step.type === 'stop') {
+        await repo.deleteBotSession(bot.id, userId, chatId);
+        return;
+      }
+      if (step.type === 'start') {
+        if (!step.next || step.next === step.id) break;
+        currentId = step.next;
+        continue;
+      }
+      if (step.type === 'goto') {
+        if (!step.next || step.next === step.id) break;
+        currentId = step.next;
+        continue;
+      }
+      if (step.type === 'condition') {
+        const ok = evalCondition(step, vars);
+        currentId = ok ? (step.yes || '') : (step.no || '');
+        continue;
+      }
+      if (step.type === 'question') {
+        await sendAsBot(bot, chatId, formatBotText(step.text || '', vars), null);
+        await repo.saveBotSession(bot.id, userId, chatId, step.id, vars);
+        return;
+      }
+      if (step.type === 'message') {
+        const buttons = Array.isArray(step.buttons) ? step.buttons : [];
+        await sendAsBot(bot, chatId, formatBotText(step.text || '', vars), null, buttons.length ? buttons.map((button) => ({ text: formatBotText(button.text, vars) })) : null);
+        if (buttons.length) {
+          await repo.saveBotSession(bot.id, userId, chatId, step.id, vars);
+          return;
+        }
+        if (!step.next) {
+          await repo.deleteBotSession(bot.id, userId, chatId);
+          return;
+        }
+        currentId = step.next;
+        continue;
+      }
+      break;
+    }
+    await repo.deleteBotSession(bot.id, userId, chatId);
   }
 
   // Вызывается после сохранения нового сообщения в чате. Сообщения самих ботов ботов не запускают.
@@ -124,6 +219,8 @@ function createBots({ db, repo, hub, deliverPush }) {
       await repo.enqueueBotUpdate(bot.id, payload);
       // Очередь не должна расти бесконечно: держим не больше 200 последних обновлений и не старше 7 дней.
       if (repo.cleanupBotUpdates) await repo.cleanupBotUpdates(bot.id).catch(() => {});
+      try { await runScenario(bot, chatId, message, chatInfo); }
+      catch (err) { console.error('[bots] ошибка сценария бота:', (err && err.message) || err); }
     }
   }
 

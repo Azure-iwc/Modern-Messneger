@@ -45,10 +45,29 @@ function createRepo(db) {
     } catch (_) { return null; }
   }
 
+  function parseButtons(v) {
+    if (!v) return [];
+    if (Array.isArray(v)) return v.filter((b) => b && typeof b === 'object' && b.text);
+    try {
+      const list = JSON.parse(String(v));
+      return Array.isArray(list) ? list.filter((b) => b && typeof b === 'object' && b.text) : [];
+    } catch (_) { return []; }
+  }
+
+  function parseStoredScenario(v) {
+    if (!v) return null;
+    if (typeof v === 'object') return v;
+    try {
+      const s = JSON.parse(String(v));
+      return s && typeof s === 'object' && !Array.isArray(s) ? s : null;
+    } catch (_) { return null; }
+  }
+
   function toMessage(row) {
     return {
       id: row.id, chatId: row.chat_id ?? null, senderId: row.sender_id, text: row.text, createdAt: iso(row.created_at),
       attachment: parseAttachment(row.attachment),
+      buttons: parseButtons(row.buttons),
       sender: { id: row.sender_id, displayName: row.sender_name, username: row.sender_username, color: row.sender_color, avatarUrl: avatarUrl(row.sender_avatar_id), tag: row.sender_tag || null, isBot: !!row.sender_is_bot }
     };
   }
@@ -286,7 +305,7 @@ function createRepo(db) {
 
   /* ---------- Сообщения чатов ---------- */
   const MESSAGE_SELECT =
-    `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.attachment, m.created_at,
+    `select m.id::int as id, m.chat_id::int as chat_id, m.sender_id::int as sender_id, m.text, m.attachment, m.buttons, m.created_at,
             u.display_name as sender_name, u.username as sender_username, u.color as sender_color, u.avatar_id::int as sender_avatar_id, u.is_bot as sender_is_bot, ` + tagSql('u') + ` as sender_tag
        from messages m join users u on u.id = m.sender_id `;
 
@@ -315,12 +334,13 @@ function createRepo(db) {
     return { messages: rows.map(toMessage), hasMore };
   }
 
-  async function insertMessage(chatId, senderId, text, attachment) {
+  async function insertMessage(chatId, senderId, text, attachment, buttons) {
     const attachmentJson = attachment ? JSON.stringify(attachment) : null;
+    const buttonsJson = Array.isArray(buttons) && buttons.length ? JSON.stringify(buttons) : null;
     return db.tx(async (q) => {
       const ins = await q.query(
-        'insert into messages (chat_id, sender_id, text, attachment) values ($1, $2, $3, $4) returning id::int as id, chat_id::int as chat_id, sender_id::int as sender_id, text, attachment, created_at',
-        [chatId, senderId, text, attachmentJson]);
+        'insert into messages (chat_id, sender_id, text, attachment, buttons) values ($1, $2, $3, $4, $5) returning id::int as id, chat_id::int as chat_id, sender_id::int as sender_id, text, attachment, buttons, created_at',
+        [chatId, senderId, text, attachmentJson, buttonsJson]);
       const row = ins.rows[0];
       await q.query(
         'update chat_members set last_read_message_id = greatest(last_read_message_id, $3) where chat_id = $1 and user_id = $2',
@@ -1020,10 +1040,11 @@ function createRepo(db) {
       id: row.id, userId: row.user_id, ownerId: row.owner_id ?? null,
       username: row.username, name: row.name, description: row.description || '',
       builtin: !!row.builtin, tokenPrefix: row.token_prefix || null,
+      scenario: parseStoredScenario(row.scenario),
       createdAt: iso(row.created_at)
     };
   }
-  const BOT_SELECT = `select b.id::int as id, b.user_id::int as user_id, b.owner_id::int as owner_id, b.username, b.name, b.description, b.builtin, b.token_prefix, b.token_hash, b.created_at from bots b `;
+  const BOT_SELECT = `select b.id::int as id, b.user_id::int as user_id, b.owner_id::int as owner_id, b.username, b.name, b.description, b.builtin, b.token_prefix, b.token_hash, b.scenario, b.created_at from bots b `;
 
   async function createBot({ ownerId, username, displayName, description, tokenHash, tokenPrefix, builtin }) {
     const lc = normUsername(username);
@@ -1068,6 +1089,28 @@ function createRepo(db) {
     const r = await db.query('delete from users u using bots b where b.user_id = u.id and b.id = $1 returning b.id as id', [id]);
     return r.rowCount > 0;
   }
+  async function updateBotScenario(botId, scenario) {
+    const r = await db.query(
+      'update bots set scenario = $2 where id = $1 returning id::int as id, user_id::int as user_id, owner_id::int as owner_id, username, name, description, builtin, token_prefix, scenario, created_at',
+      [botId, scenario && typeof scenario === 'object' ? JSON.stringify(scenario) : String(scenario || '')]);
+    return r.rows[0] ? botToPublic(r.rows[0]) : null;
+  }
+  async function getBotSession(botId, userId, chatId) {
+    const r = await db.query('select step_id, vars from bot_sessions where bot_id = $1 and user_id = $2 and chat_id = $3', [botId, userId, chatId]);
+    if (!r.rows[0]) return null;
+    let vars = {};
+    try { vars = JSON.parse(r.rows[0].vars || '{}') || {}; } catch (_) { vars = {}; }
+    return { stepId: r.rows[0].step_id || '', vars };
+  }
+  async function saveBotSession(botId, userId, chatId, stepId, vars) {
+    await db.query(
+      `insert into bot_sessions (bot_id, user_id, chat_id, step_id, vars) values ($1, $2, $3, $4, $5)
+       on conflict (bot_id, user_id, chat_id) do update set step_id = excluded.step_id, vars = excluded.vars, updated_at = now()`,
+      [botId, userId, chatId, stepId || '', JSON.stringify(vars || {})]);
+  }
+  async function deleteBotSession(botId, userId, chatId) {
+    await db.query('delete from bot_sessions where bot_id = $1 and user_id = $2 and chat_id = $3', [botId, userId, chatId]);
+  }
   async function enqueueBotUpdate(botId, payload) {
     const r = await db.query('insert into bot_updates (bot_id, payload) values ($1, $2) returning id::int as id', [botId, JSON.stringify(payload)]);
     return r.rows[0].id;
@@ -1110,6 +1153,7 @@ function createRepo(db) {
   return {
     setPresence(fn) { isOnline = fn; },
     createBot, findBotByTokenHash, findBotByUserId, findBotByUsername, getBotById, listBotsFor, countOwnedBots, deleteBot,
+    updateBotScenario, getBotSession, saveBotSession, deleteBotSession,
     enqueueBotUpdate, getBotUpdates, pruneBotUpdates, cleanupBotUpdates, chatBotMembers, getChatInfo,
     savePushToken, deletePushToken, deletePushTokens, pushTokensForUsers,
     toUser, toMessage,

@@ -228,3 +228,18 @@ create table if not exists bot_updates (
 create index if not exists bot_updates_bot_idx on bot_updates(bot_id, id);
 -- TeraBox-бэкенд: идентификатор файла в облаке TeraBox (fs_id) для скачивания и удаления.
 alter table cloud_files add column if not exists remote_id text;
+
+-- Конструктор ботов (как в amo): сценарий хранится JSON-текстом в карточке бота,
+-- кнопки под сообщениями бота — отдельным JSON-полем, состояние диалога — в bot_sessions.
+alter table bots add column if not exists scenario text not null default '';
+alter table messages add column if not exists buttons text;
+create table if not exists bot_sessions (
+  bot_id bigint not null references bots(id) on delete cascade,
+  user_id bigint not null references users(id) on delete cascade,
+  chat_id bigint not null references chats(id) on delete cascade,
+  step_id text not null default '',
+  vars text not null default '{}',
+  updated_at timestamptz not null default now(),
+  primary key (bot_id, user_id, chat_id)
+);
+create index if not exists bot_sessions_bot_idx on bot_sessions(bot_id, updated_at);
