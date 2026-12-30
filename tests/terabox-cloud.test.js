@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createDb } = require('../server/db');
 const { createRepo } = require('../server/repo');
-const { createCloud } = require('../server/cloud');
+const { createCloud, extractTeraboxTokens } = require('../server/cloud');
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
@@ -38,7 +38,16 @@ class FakeUploader {
 
 function fakeFetch(store) {
   return async (url, opts) => {
-    const m = /\/dl\/(\d+)$/.exec(String(url));
+    const u = String(url);
+    if (u.includes('terabox.com/api/home/info')) {
+      return { ok: true, status: 200, json: async () => ({ errno: 0, data: { sign1: 'sign-one', sign3: 'sign-three', timestamp: 1700000000 } }) };
+    }
+    if (u.includes('terabox.com/api/download')) {
+      let fid = '0';
+      try { const p = new URL(u).searchParams.get('fidlist') || '[]'; fid = String(JSON.parse(p)[0]); } catch (_) { /* оставляем 0 */ }
+      return { ok: true, status: 200, json: async () => ({ errno: 0, dlink: [{ dlink: 'https://tb.fake/dl/' + fid }] }) };
+    }
+    const m = /\/dl\/(\d+)$/.exec(u);
     const f = m && store.files.get(m[1]);
     if (!f) return new Response('not found', { status: 404 });
     const data = f.data;
@@ -217,4 +226,60 @@ test('Автоочистка очереди ботов: не больше 200 п
   await db.query("update bot_updates set created_at = now() - interval '8 days' where bot_id = $1", [bot.id]);
   assert.equal(await repo.cleanupBotUpdates(bot.id), 200);
   assert.equal((await db.query('select count(*)::int as n from bot_updates where bot_id = $1', [bot.id])).rows[0].n, 0);
+});
+
+test('TeraBox: jsToken и bdstoken извлекаются из HTML страницы /main', () => {
+  const token = 'A'.repeat(128);
+  const encoded = encodeURIComponent('function fn(a){window.jsToken = a};fn("' + token + '")');
+  const html = '<html><script>window.__DATA__={"bdstoken":"' + 'B'.repeat(32) + '","jsToken":"' + encoded + '"}</script></html>';
+  const r = extractTeraboxTokens(html);
+  assert.equal(r.jsToken, token);
+  assert.equal(r.bdstoken, 'B'.repeat(32));
+  assert.deepEqual(extractTeraboxTokens('нет токенов'), { jsToken: '', bdstoken: '' });
+});
+
+test('TeraBox: jsToken запрашивается со страницы /main и обновляется при "need verify"', async (t) => {
+  const { db, ownerId } = await freshDb();
+  t.after(async () => { await db.close(); });
+  const token = 'C'.repeat(128);
+  const encoded = encodeURIComponent('function fn(a){window.jsToken = a};fn("' + token + '")');
+  const html = '<script>{"bdstoken":"' + 'D'.repeat(32) + '","jsToken":"' + encoded + '"}</script>';
+  const fake = new FakeUploader();
+  let mainFetches = 0, factoryCalls = 0, lastCreds = null;
+  const mixedFetch = async (url, opts) => {
+    if (String(url).includes('terabox.com/main')) {
+      mainFetches++;
+      const cookie = (opts && opts.headers && opts.headers.Cookie) || '';
+      assert.match(cookie, /ndus=test-ndus/);
+      return { ok: true, status: 200, text: async () => html };
+    }
+    return fakeFetch(fake)(url, opts);
+  };
+  const uploaderFactory = (creds) => {
+    factoryCalls++; lastCreds = creds;
+    if (factoryCalls === 1) {
+      return {
+        async createDirectory() { return { success: true }; },
+        async uploadFile() { return { success: false, message: 'Precreate failed: need verify' }; },
+        async downloadFile() { return { success: false, message: 'need verify' }; },
+        async deleteFiles() { return { success: true }; },
+        async fetchFileList() { return { success: true, data: { list: [] } }; }
+      };
+    }
+    return fake;
+  };
+  const cloud = createCloud({
+    db,
+    options: { terabox: { ndus: 'test-ndus', appId: '250528' }, uploaderFactory, fetch: mixedFetch, dir: '/tb' }
+  });
+  const meta = await cloud.put({ ownerId, buf: PNG, name: 'pic.png', kind: 'image', mime: 'image/png' });
+  assert.equal(meta.storage, 'terabox');
+  assert.ok(meta.remoteKey.startsWith('/tb/mm_'));
+  assert.equal(meta.remoteId, '1');
+  assert.equal(factoryCalls, 2, 'после need verify загрузчик пересоздаётся с новым jsToken');
+  assert.equal(mainFetches, 2);
+  assert.equal(lastCreds.jsToken, token);
+  assert.equal(lastCreds.bdstoken, 'D'.repeat(32));
+  const dl = await cloud.data(meta.cloudId);
+  assert.ok(dl.data.equals(PNG));
 });
