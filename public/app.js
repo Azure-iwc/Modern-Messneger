@@ -99,7 +99,7 @@
     svTitle: '', svDesc: '', svColor: null, svEditTitle: '', svEditDesc: '', svEditColor: null, svChannelTitle: '', svChannelDesc: '',
     adminTab: 'overview', adminStats: null, adminUsers: [], adminContent: null, adminQ: '', adminLoading: false, adminConfirm: null, adminTimer: null,
     call: null, callDraft: '', callSeq: 0,
-    botToken: '', botBusy: false
+    botToken: '', botBusy: false, botBuilder: null, botBuilderSel: ''
   };
   const data = {
     user: null, users: new Map(), online: new Set(), chats: new Map(),
@@ -1296,8 +1296,14 @@
     const first = prevKey.value === null || prevKey.value !== key || (t - prevTs.value) > 5 * 60000;
     const author = (!mine && chat.kind === 'group') ? '<span class="bubble-author">' + esc(m.sender ? m.sender.displayName : 'Участник') + (m.sender ? ' ' + botBadge(m.sender) + ' ' + tagBadge(m.sender) : '') + '</span>' : '';
     const ticks = (mine && chat.kind === 'direct') ? '<span class="ticks' + (seenByPeer(chat, m.id) ? ' read' : '') + '" title="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '" aria-label="' + (seenByPeer(chat, m.id) ? 'Прочитано' : 'Отправлено') + '">' + (seenByPeer(chat, m.id) ? '✓✓' : '✓') + '</span>' : '';
+    const botButtons = (!mine && Array.isArray(m.buttons) && m.buttons.length)
+      ? '<div class="bubble-buttons">' + m.buttons.map((b) => {
+          const label = String((b && b.text) || '');
+          return '<button type="button" class="bot-choice" data-action="bot-button" data-label="' + esc(label) + '">' + esc(label) + '</button>';
+        }).join('') + '</div>'
+      : '';
     html += '<div class="msg' + (mine ? ' me' : '') + (first ? ' first' : '') + (m.attachment && m.attachment.kind === 'sticker' ? ' msg-sticker' : '') + '" data-mid="' + esc(String(m.id)) + '">' +
-      '<div class="bubble">' + author + (m.attachment ? attachmentHTML(m) : '') + (m.text ? '<span class="bubble-text">' + esc(m.text) + '</span>' : '') + '</div>' +
+      '<div class="bubble">' + author + (m.attachment ? attachmentHTML(m) : '') + (m.text ? '<span class="bubble-text">' + esc(m.text) + '</span>' : '') + botButtons + '</div>' +
       '<span class="msg-meta">' + fmtTime(t) + ticks + '</span></div>';
     prevKey.value = key; prevTs.value = t;
     return html;
@@ -1411,16 +1417,16 @@
     try { inp.setSelectionRange(pos, pos); } catch (e) { /* не поддерживается */ }
     autoGrow();
   }
-  async function sendMessage(attachment) {
+  async function sendMessage(attachment, textOverride) {
     const chat = activeChat(); if (!chat) return false;
     const inp = $('#msgInput');
-    const text = inp.value.replace(/\s+$/, '').trim();
+    const text = (textOverride !== undefined && textOverride !== null ? String(textOverride) : inp.value).replace(/\s+$/, '').trim();
     if (!text && !attachment) { updateComposer(); return false; }
     if (text.length > 4000) { showToast({ title: 'Слишком длинное сообщение', text: 'До 4000 символов.' }); return false; }
     const tempId = 'p' + (++tempSeq) + '-' + Date.now();
     const pendingItem = { chatId: chat.id, tempId, text, attachment: attachment || null, createdAt: new Date().toISOString() };
     data.pending.push(pendingItem);
-    inp.value = ''; data.drafts.delete(chat.id); hideEmojiPanel(); autoGrow();
+    if (textOverride === undefined || textOverride === null) { inp.value = ''; data.drafts.delete(chat.id); hideEmojiPanel(); autoGrow(); }
     inputTypingState(false, true);
     renderChat(); renderSidebar();
     try {
@@ -1434,7 +1440,7 @@
       return true;
     } catch (err) {
       data.pending = data.pending.filter((p) => p.tempId !== tempId);
-      if (ui.loadedChat === chat.id && !$('#msgInput').value.trim()) { $('#msgInput').value = text; autoGrow(); }
+      if ((textOverride === undefined || textOverride === null) && ui.loadedChat === chat.id && !$('#msgInput').value.trim()) { $('#msgInput').value = text; autoGrow(); }
       if (ui.screen === 'hub') renderChat({ keepScroll: true });
       showToast({ title: 'Сообщение не отправлено', text: err.message });
       return false;
@@ -1486,7 +1492,7 @@
   function focusPaneId(id) { const el = $('#' + id); if (el) el.focus({ preventScroll: true }); }
   function focusPaneSel(sel) { const el = $('#pane').querySelector(sel); if (el) el.focus({ preventScroll: true }); }
   function openPane(kind) {
-    if (!data.user || !['search', 'settings', 'share', 'devices', 'group', 'channel', 'community', 'communityAdd', 'communityChat', 'server', 'serverJoin', 'serverEdit', 'serverChannel'].includes(kind)) return;
+    if (!data.user || !['search', 'settings', 'share', 'devices', 'group', 'channel', 'community', 'communityAdd', 'communityChat', 'server', 'serverJoin', 'serverEdit', 'serverChannel', 'botBuilder'].includes(kind)) return;
     ui.pane = kind; ui.groupErr = ''; ui.paneBusy = false;
     closeCharms(); hideEmojiPanel();
     if (ui.appbar && ui.screen === 'hub') { ui.appbar = false; if (activeChat()) renderAppbar(activeChat()); }
@@ -1535,8 +1541,8 @@
   }
   function renderPane() {
     const kind = ui.pane; if (!kind) return;
-    const titles = { search: 'Поиск', settings: 'Настройки', share: 'Поделиться', devices: 'Устройства', group: 'Новая группа', channel: 'Новый канал', community: 'Новое сообщество', communityAdd: 'Добавить участников', communityChat: 'Новый чат', server: 'Новый сервер', serverJoin: 'Войти по коду', serverEdit: 'Изменить сервер', serverChannel: 'Новый канал сервера' };
-    const icons = { search: 'search', settings: 'gear', share: 'share', devices: 'devices', group: 'group', channel: 'broadcast', community: 'community', communityAdd: 'plus', communityChat: 'group', server: 'server', serverJoin: 'link', serverEdit: 'gear', serverChannel: 'hash' };
+    const titles = { search: 'Поиск', settings: 'Настройки', share: 'Поделиться', devices: 'Устройства', group: 'Новая группа', channel: 'Новый канал', community: 'Новое сообщество', communityAdd: 'Добавить участников', communityChat: 'Новый чат', server: 'Новый сервер', serverJoin: 'Войти по коду', serverEdit: 'Изменить сервер', serverChannel: 'Новый канал сервера', botBuilder: 'Конструктор ботов' };
+    const icons = { search: 'search', settings: 'gear', share: 'share', devices: 'devices', group: 'group', channel: 'broadcast', community: 'community', communityAdd: 'plus', communityChat: 'group', server: 'server', serverJoin: 'link', serverEdit: 'gear', serverChannel: 'hash', botBuilder: 'gear' };
     $('#paneTitle').textContent = titles[kind];
     $('use', $('#paneIcon')).setAttribute('href', '#i-' + icons[kind]);
     const body = $('#paneBody');
@@ -1552,6 +1558,7 @@
     else if (kind === 'server') body.innerHTML = serverPaneHTML();
     else if (kind === 'serverJoin') body.innerHTML = serverJoinPaneHTML();
     else if (kind === 'serverEdit') body.innerHTML = serverEditPaneHTML();
+    else if (kind === 'botBuilder') body.innerHTML = botBuilderPaneHTML();
     else body.innerHTML = serverChannelPaneHTML();
     markActiveCharm();
   }
@@ -1685,11 +1692,17 @@
       '</section>' +
       (function botsSection() {
         const b = data.bots || { directory: [], mine: [], maxBots: 10 };
-        const botRow = (bot, own) => '<div class="toggle-row"><div class="tl"><b>' + esc(bot.name) + ' ' + botBadge({ isBot: true }) + '</b><span>#' + esc(bot.username) + (bot.description ? ' · ' + esc(bot.description) : '') + '</span></div>' +
-          '<button type="button" class="btn ghost" data-action="open-bot" data-user="' + bot.userId + '">Написать</button>' +
-          (own ? '<button type="button" class="btn ghost" data-action="delete-bot" data-id="' + bot.id + '">Удалить</button>' : '') + '</div>';
+        const botRow = (bot, own) => {
+          const sc = bot.scenario || null;
+          const enabled = !!(sc && sc.enabled && Array.isArray(sc.steps) && sc.steps.length);
+          const actions = (own
+            ? '<button type="button" class="btn ghost" data-action="open-bot-builder" data-id="' + bot.id + '">' + (enabled ? 'Конструктор' : 'Настроить') + '</button>' : '') +
+            '<button type="button" class="btn ghost" data-action="open-bot" data-user="' + bot.userId + '">Написать</button>' +
+            (own ? '<button type="button" class="btn ghost" data-action="delete-bot" data-id="' + bot.id + '">Удалить</button>' : '');
+          return '<div class="toggle-row bot-row"><div class="tl"><b>' + esc(bot.name) + ' ' + botBadge({ isBot: true }) + (own ? ' <span class="bot-state ' + (enabled ? 'on' : 'off') + '">' + (enabled ? 'сценарий включён' : 'сценарий выключен') + '</span>' : '') + '</b><span>#' + esc(bot.username) + (bot.description ? ' · ' + esc(bot.description) : '') + '</span></div><div class="bot-row-actions">' + actions + '</div></div>';
+        };
         let html = '<section class="set-group" id="botsGroup"><h3>Боты</h3>' +
-          '<p class="set-note">Встроенный эхо-бот отвечает на сообщения и команды /start, /help. Своего бота можно подключить по Bot API (getUpdates / sendMessage) — токен показывается один раз после создания.</p>';
+          '<p class="set-note">Встроенный эхо-бот отвечает на сообщения и команды /start, /help. Для своих ботов доступен визуальный конструктор сценариев: сообщения с кнопками, вопросы, условия и переходы — без программирования. Bot API (getUpdates / sendMessage) тоже работает, токен показывается один раз после создания.</p>';
         if ((b.directory || []).length) html += (b.directory || []).map((x) => botRow(x, false)).join('');
         if ((b.mine || []).length) html += '<h4 class="res-head">Мои боты</h4>' + b.mine.map((x) => botRow(x, true)).join('');
         html += '<p class="set-note">Новый бот: логин из латиницы, цифр и подчёркивания (3–20 символов), другие увидят его как #логин.</p>' +
@@ -2626,6 +2639,217 @@
       showToast({ title: 'Бот удалён', text: 'Бот и его сообщения удалены.' });
     } catch (err) { showToast({ title: 'Не удалось удалить бота', text: err.message }); }
   }
+  /* ---------- Конструктор ботов (как в amo) ---------- */
+  const BOT_STEP_TITLES = { start: 'Старт', message: 'Сообщение', question: 'Вопрос', condition: 'Условие', goto: 'Переход', stop: 'Стоп' };
+  const BOT_CONDITION_TITLES = { equals: 'равно', not_equals: 'не равно', contains: 'содержит', empty: 'пусто', not_empty: 'не пусто' };
+
+  function botDefaultScenario(bot) {
+    const title = (bot && bot.name) || 'бот';
+    return {
+      enabled: true,
+      startStepId: 'start',
+      steps: [
+        { id: 'start', type: 'start', next: 'hello' },
+        { id: 'hello', type: 'message', text: 'Привет! Я ' + title + '. Чем помочь?', buttons: [
+          { text: 'Рассказать о боте', next: 'about' },
+          { text: 'Оставить сообщение', next: 'ask' }
+        ], next: '' },
+        { id: 'about', type: 'message', text: 'Это бот Modern messenger. Его сценарий можно изменить в конструкторе.', buttons: [], next: 'stop' },
+        { id: 'ask', type: 'question', text: 'Напишите коротко, что вы хотите передать:', variable: 'message', next: 'thanks' },
+        { id: 'thanks', type: 'message', text: 'Спасибо! Я сохранил ваш ответ.', buttons: [], next: 'stop' },
+        { id: 'stop', type: 'stop', next: '' }
+      ]
+    };
+  }
+
+  function openBotBuilder(id) {
+    const all = (data.bots.mine || []).concat(data.bots.directory || []);
+    const bot = all.find((x) => x.id === id);
+    if (!bot || bot.builtin) { showToast({ title: 'Конструктор недоступен', text: 'Выберите своего бота в разделе «Мои боты».' }); return; }
+    let scenario = bot.scenario;
+    if (!scenario || !Array.isArray(scenario.steps) || !scenario.steps.length) scenario = botDefaultScenario(bot);
+    else { try { scenario = JSON.parse(JSON.stringify(scenario)); } catch (e) { scenario = botDefaultScenario(bot); } }
+    ui.botBuilder = { botId: bot.id, userId: bot.userId, name: bot.name, username: bot.username, scenario };
+    openPane('botBuilder');
+  }
+
+  function botStepOptions(steps, selected, emptyLabel) {
+    let html = '<option value="">' + esc(emptyLabel || '— остановить бота —') + '</option>';
+    (steps || []).forEach((s) => {
+      let snippet = '';
+      if (s.type === 'message' || s.type === 'question') snippet = String(s.text || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+      const label = (BOT_STEP_TITLES[s.type] || s.type) + ' · ' + s.id + (snippet ? ' · ' + snippet : '');
+      html += '<option value="' + esc(s.id) + '"' + (s.id === selected ? ' selected' : '') + '>' + esc(label) + '</option>';
+    });
+    return html;
+  }
+
+  function botBuilderPaneHTML() {
+    const b = ui.botBuilder;
+    if (!b) return '<p class="set-note">Бот не выбран.</p>';
+    const sc = b.scenario || { enabled: false, steps: [] };
+    const steps = sc.steps || [];
+    const stepField = (step, prop, tag, extra) => {
+      const value = step[prop] == null ? '' : String(step[prop]);
+      if (tag === 'textarea') return '<textarea rows="2" maxlength="2000" data-bot-step="' + esc(step.id) + '" data-bot-prop="' + prop + '" aria-label="' + esc(extra || prop) + '">' + esc(value) + '</textarea>';
+      if (tag === 'select') return '<select data-bot-step="' + esc(step.id) + '" data-bot-prop="' + prop + '" aria-label="' + esc(extra || prop) + '">' + botStepOptions(steps, value, extra) + '</select>';
+      return '<input type="text" maxlength="' + (prop === 'variable' ? 32 : 200) + '" value="' + esc(value) + '" data-bot-step="' + esc(step.id) + '" data-bot-prop="' + prop + '" aria-label="' + esc(extra || prop) + '" autocomplete="off">';
+    };
+    let html = '<div class="bot-builder">' +
+      '<div class="bot-builder-bar"><div class="bot-builder-title"><b>' + esc(b.name) + '</b><span>#' + esc(b.username) + '</span></div>' +
+      '<button type="button" class="switch" role="switch" aria-checked="' + (sc.enabled ? 'true' : 'false') + '" data-action="bot-toggle-enabled" aria-label="Включить сценарий бота"></button></div>' +
+      '<p class="set-note">Соберите цепочку как конструктор: <b>Старт → Сообщение / Вопрос / Условие → следующий шаг</b>. Сценарий работает в личном чате с ботом и запускается командой <b>/start</b> или первым сообщением. Кнопки под сообщением ведут в свою ветку.</p>' +
+      '<div class="bot-builder-actions">' +
+        '<button type="button" class="btn ghost" data-action="bot-builder-back">' + icon('back') + 'К ботам</button>' +
+        '<button type="button" class="btn ghost" data-action="bot-test-scenario">' + icon('chat') + 'Проверить в чате</button>' +
+        '<button type="button" class="btn" data-action="bot-save-scenario">' + icon('check') + 'Сохранить сценарий</button>' +
+      '</div><div class="bot-steps">';
+
+    steps.forEach((step, idx) => {
+      const title = BOT_STEP_TITLES[step.type] || step.type;
+      let body = '';
+      if (step.type === 'start') {
+        body = '<label class="bot-field-label">После запуска перейти к шагу</label><div class="field">' + stepField(step, 'next', 'select', '— выберите шаг —') + '</div>';
+      } else if (step.type === 'message') {
+        body = '<label class="bot-field-label">Текст сообщения</label><div class="field">' + stepField(step, 'text', 'textarea', 'Текст сообщения') + '</div>' +
+          '<label class="bot-field-label">Кнопки под сообщением (до 3)</label>' +
+          '<div class="bot-buttons-editor">';
+        (step.buttons || []).forEach((button, bi) => {
+          body += '<div class="bot-btn-row">' +
+            '<input type="text" maxlength="60" placeholder="Текст кнопки" aria-label="Текст кнопки" data-bot-step="' + esc(step.id) + '" data-bot-button="' + bi + '" data-bot-prop="text" value="' + esc(button.text || '') + '" autocomplete="off">' +
+            '<select aria-label="Куда ведёт кнопка" data-bot-step="' + esc(step.id) + '" data-bot-button="' + bi + '" data-bot-prop="next">' + botStepOptions(steps, button.next || '', '— остановить бота —') + '</select>' +
+            '<button type="button" class="btn ghost" data-action="bot-del-button" data-step="' + esc(step.id) + '" data-index="' + bi + '">Убрать</button></div>';
+        });
+        if ((step.buttons || []).length < 3) body += '<button type="button" class="btn ghost" data-action="bot-add-button" data-step="' + esc(step.id) + '">' + icon('plus') + 'Добавить кнопку</button>';
+        body += '</div>';
+        if (!(step.buttons || []).length) body += '<label class="bot-field-label">Следующий шаг</label><div class="field">' + stepField(step, 'next', 'select') + '</div>';
+      } else if (step.type === 'question') {
+        body = '<label class="bot-field-label">Текст вопроса</label><div class="field">' + stepField(step, 'text', 'textarea', 'Текст вопроса') + '</div>' +
+          '<label class="bot-field-label">Куда сохранить ответ (переменная)</label><div class="field">' + stepField(step, 'variable', 'input', 'Имя переменной') + '</div>' +
+          '<label class="bot-field-label">После ответа перейти к шагу</label><div class="field">' + stepField(step, 'next', 'select') + '</div>';
+      } else if (step.type === 'condition') {
+        const ops = Object.keys(BOT_CONDITION_TITLES).map((op) => '<option value="' + op + '"' + (step.operator === op ? ' selected' : '') + '>' + BOT_CONDITION_TITLES[op] + '</option>').join('');
+        body = '<div class="bot-condition-row"><div><label class="bot-field-label">Переменная</label><div class="field">' + stepField(step, 'variable', 'input', 'Имя переменной') + '</div></div>' +
+          '<div><label class="bot-field-label">Условие</label><div class="field"><select data-bot-step="' + esc(step.id) + '" data-bot-prop="operator" aria-label="Условие">' + ops + '</select></div></div>' +
+          '<div><label class="bot-field-label">Значение</label><div class="field">' + stepField(step, 'value', 'input', 'Значение') + '</div></div></div>' +
+          '<label class="bot-field-label">Если условие выполнено — перейти к</label><div class="field">' + stepField(step, 'yes', 'select') + '</div>' +
+          '<label class="bot-field-label">Если не выполнено — перейти к</label><div class="field">' + stepField(step, 'no', 'select') + '</div>';
+      } else if (step.type === 'goto') {
+        body = '<label class="bot-field-label">Перейти к шагу</label><div class="field">' + stepField(step, 'next', 'select') + '</div>';
+      } else if (step.type === 'stop') {
+        body = '<p class="set-note">Диалог завершится, сохранённое состояние пользователя сбросится.</p>';
+      }
+      html += '<details class="bot-step" ' + (idx === 0 ? 'open' : '') + '><summary><span class="bot-step-type type-' + esc(step.type) + '">' + esc(title) + '</span><span class="bot-step-id">' + esc(step.id) + '</span>' +
+        (step.type === 'start' ? '' : '<button type="button" class="btn ghost bot-step-del" data-action="bot-del-step" data-step="' + esc(step.id) + '">Удалить</button>') +
+        '</summary><div class="bot-step-body">' + body + '</div></details>';
+    });
+    html += '</div>' +
+      '<div class="bot-add-row"><span class="bot-field-label">Добавить шаг:</span>' +
+        '<button type="button" class="btn ghost" data-action="bot-add-step" data-type="message">Сообщение</button>' +
+        '<button type="button" class="btn ghost" data-action="bot-add-step" data-type="question">Вопрос</button>' +
+        '<button type="button" class="btn ghost" data-action="bot-add-step" data-type="condition">Условие</button>' +
+        '<button type="button" class="btn ghost" data-action="bot-add-step" data-type="goto">Переход</button>' +
+        '<button type="button" class="btn ghost" data-action="bot-add-step" data-type="stop">Стоп</button>' +
+      '</div><p class="field-err" id="botBuilderErr" role="alert"></p></div>';
+    return html;
+  }
+
+  function botNextId(scenario) {
+    const ids = new Set((scenario.steps || []).map((s) => s.id));
+    let n = 1;
+    while (ids.has('step' + n)) n++;
+    return 'step' + n;
+  }
+
+  function botAddStep(type) {
+    const b = ui.botBuilder; if (!b) return;
+    const sc = b.scenario; sc.steps = sc.steps || [];
+    const id = botNextId(sc);
+    const step = { id, type };
+    if (type === 'message') { step.text = 'Новое сообщение'; step.buttons = []; step.next = ''; }
+    else if (type === 'question') { step.text = 'Введите ответ:'; step.variable = 'answer'; step.next = ''; }
+    else if (type === 'condition') { step.variable = 'answer'; step.operator = 'equals'; step.value = ''; step.yes = ''; step.no = ''; }
+    else if (type === 'goto') { step.next = ''; }
+    else step.type = 'stop';
+    const stopIdx = sc.steps.findIndex((s) => s.type === 'stop');
+    if (stopIdx >= 0) sc.steps.splice(stopIdx, 0, step); else sc.steps.push(step);
+    renderPane();
+    const cards = $$('.bot-step', $('#paneBody')); const last = cards[cards.length - 1]; if (last) { last.open = true; last.scrollIntoView({ block: 'nearest' }); }
+  }
+
+  function botDeleteStep(stepId) {
+    const b = ui.botBuilder; if (!b || !stepId) return;
+    const sc = b.scenario;
+    sc.steps = (sc.steps || []).filter((s) => s.id !== stepId);
+    const fix = (v) => (v === stepId ? '' : v);
+    sc.steps.forEach((s) => {
+      if (s.next === stepId) s.next = '';
+      if (s.yes === stepId) s.yes = '';
+      if (s.no === stepId) s.no = '';
+      (s.buttons || []).forEach((btn) => { if (btn.next === stepId) btn.next = ''; });
+    });
+    if (sc.startStepId === stepId) { const st = sc.steps.find((s) => s.type === 'start') || sc.steps[0]; sc.startStepId = st ? st.id : ''; }
+    renderPane();
+  }
+
+  function botAddButton(stepId) {
+    const sc = ui.botBuilder && ui.botBuilder.scenario; if (!sc) return;
+    const step = (sc.steps || []).find((s) => s.id === stepId); if (!step) return;
+    step.buttons = step.buttons || [];
+    if (step.buttons.length >= 3) return;
+    step.buttons.push({ text: 'Кнопка ' + (step.buttons.length + 1), next: '' });
+    renderPane();
+  }
+
+  function botDeleteButton(stepId, index) {
+    const sc = ui.botBuilder && ui.botBuilder.scenario; if (!sc) return;
+    const step = (sc.steps || []).find((s) => s.id === stepId); if (!step || !Array.isArray(step.buttons)) return;
+    step.buttons.splice(index, 1);
+    renderPane();
+  }
+
+  function updateBotBuilderField(t) {
+    const b = ui.botBuilder; if (!b || !b.scenario) return;
+    const step = (b.scenario.steps || []).find((s) => s.id === t.dataset.botStep); if (!step) return;
+    const prop = t.dataset.botProp;
+    if (!prop) return;
+    if (t.dataset.botButton !== undefined) {
+      const bi = Number(t.dataset.botButton);
+      step.buttons = step.buttons || [];
+      if (step.buttons[bi]) {
+        if (prop === 'text') step.buttons[bi].text = t.value;
+        else if (prop === 'next') step.buttons[bi].next = t.value;
+      }
+    } else if (prop === 'text') {
+      step.text = t.value;
+    } else if (prop === 'operator') {
+      step.operator = t.value;
+    } else if (prop === 'next' || prop === 'yes' || prop === 'no') {
+      step[prop] = t.value;
+    } else if (prop === 'variable' || prop === 'value') {
+      step[prop] = t.value;
+    }
+  }
+
+  async function saveBotScenario(openChatAfter) {
+    const b = ui.botBuilder; if (!b) return;
+    const errEl = $('#botBuilderErr'); if (errEl) errEl.textContent = '';
+    try {
+      const res = await api('PUT', '/api/bots/' + b.botId + '/scenario', { scenario: b.scenario });
+      if (res.bot) {
+        b.scenario = res.bot.scenario || b.scenario;
+        const idx = (data.bots.mine || []).findIndex((x) => x.id === b.botId);
+        if (idx >= 0) data.bots.mine[idx] = Object.assign({}, data.bots.mine[idx], res.bot);
+      }
+      showToast({ title: 'Сценарий сохранён', text: 'Бот готов отвечать в личном чате.' });
+      if (openChatAfter) { const uid = b.userId; closePane(); openUserChat(uid); }
+      else if (ui.pane === 'botBuilder') renderPane();
+    } catch (err) {
+      if (errEl) errEl.textContent = err.message || 'Не удалось сохранить сценарий.';
+      showToast({ title: 'Не удалось сохранить сценарий', text: err.message || 'Проверьте шаги и попробуйте снова.' });
+    }
+  }
+
   function copyInvite() {
     const me = data.user; if (!me) return;
     const link = chatInviteLink(me.username);
@@ -4143,6 +4367,19 @@
       case 'open-bot': closePane(); openUserChat(Number(t.dataset.user)); break;
       case 'create-bot': createBot(); break;
       case 'delete-bot': deleteBot(Number(t.dataset.id)); break;
+      case 'open-bot-builder': openBotBuilder(Number(t.dataset.id)); break;
+      case 'bot-builder-back': openPane('settings'); break;
+      case 'bot-toggle-enabled': {
+        if (ui.botBuilder && ui.botBuilder.scenario) { ui.botBuilder.scenario.enabled = !ui.botBuilder.scenario.enabled; renderPane(); }
+        break;
+      }
+      case 'bot-add-step': botAddStep(t.dataset.type || 'message'); break;
+      case 'bot-del-step': botDeleteStep(t.dataset.step || ''); break;
+      case 'bot-add-button': botAddButton(t.dataset.step || ''); break;
+      case 'bot-del-button': botDeleteButton(t.dataset.step || '', Number(t.dataset.index)); break;
+      case 'bot-save-scenario': saveBotScenario(false); break;
+      case 'bot-test-scenario': saveBotScenario(true); break;
+      case 'bot-button': sendMessage(null, t.dataset.label || ''); break;
       case 'copy-bot-token': {
         const tok = ui.botToken || '';
         copyText(tok).then((ok) => showToast({ title: ok ? 'Токен скопирован' : 'Не удалось скопировать', text: ok ? 'Передайте его только своему боту.' : tok }));
@@ -4376,9 +4613,13 @@
       case 'toast-close': hideToast(); break;
     }
   });
-  document.addEventListener('change', (e) => { /* чекбоксы группы обрабатываются через click → group-toggle */ });
+  document.addEventListener('change', (e) => {
+    const t = e.target; if (!t || !t.dataset) return;
+    if (t.dataset.botStep) updateBotBuilderField(t);
+  });
   document.addEventListener('input', (e) => {
     const t = e.target; if (!t) return;
+    if (t.dataset && t.dataset.botStep) { updateBotBuilderField(t); return; }
     if (t.id === 'msgInput') {
       autoGrow();
       const chat = activeChat();

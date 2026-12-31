@@ -702,3 +702,48 @@ body[data-theme="light"] .person-tile:hover{outline-color:rgba(0,0,0,.45)}
 .attach-dl{flex:none; font-size:12.5px; font-weight:600; padding:6px 9px; border:1px solid currentColor; border-radius:2px; opacity:.9}
 .attach.is-error .attach-ph{border-style:solid; border-color:rgba(255,120,120,.55); flex-wrap:wrap}
 .attach-retry{margin-top:4px; padding:6px 10px; font-size:12.5px; font-weight:600; background:var(--accent); color:var(--accent-ink); border:none; border-radius:2px; cursor:pointer}
+
+/* ---------- Конструктор ботов ---------- */
+.bot-row{align-items:flex-start; gap:12px; flex-wrap:wrap}
+.bot-row-actions{display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end}
+.bot-state{display:inline-block; margin-left:4px; padding:2px 7px; font-size:11px; font-weight:600; border:1px solid var(--line-2); color:var(--fg-2); white-space:nowrap}
+.bot-state.on{border-color:#60A917; color:#60A917}
+.bot-builder{display:flex; flex-direction:column; gap:12px; padding-bottom:24px}
+.bot-builder-bar{display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; background:var(--bg-3); border:1px solid var(--line)}
+.bot-builder-title{display:flex; flex-direction:column; gap:2px; min-width:0}
+.bot-builder-title b{font-size:16px; overflow-wrap:anywhere}
+.bot-builder-title span{font-size:13px; color:var(--fg-2)}
+.bot-builder-actions{display:flex; flex-wrap:wrap; gap:8px}
+.bot-builder-actions .btn{flex:1 1 auto; min-width:140px}
+.bot-steps{display:flex; flex-direction:column; gap:8px}
+.bot-step{background:var(--bg-3); border:1px solid var(--line); border-left:4px solid var(--accent)}
+.bot-step>summary{display:flex; align-items:center; gap:8px; padding:9px 10px; cursor:pointer; list-style:none; user-select:none}
+.bot-step>summary::-webkit-details-marker{display:none}
+.bot-step>summary::before{content:"+"; width:16px; flex:none; font-weight:700; color:var(--fg-2)}
+.bot-step[open]>summary::before{content:"−"}
+.bot-step-type{display:inline-block; padding:2px 7px; font-size:11.5px; font-weight:700; background:var(--accent); color:var(--accent-ink); white-space:nowrap}
+.bot-step-type.type-stop{background:#647687}
+.bot-step-type.type-question{background:#008A00}
+.bot-step-type.type-condition{background:#F0A30A; color:#111}
+.bot-step-type.type-goto{background:#6A00FF}
+.bot-step-type.type-start{background:#0050EF}
+.bot-step-id{flex:1; min-width:0; font-size:12px; color:var(--fg-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.bot-step-del{min-height:30px; padding:3px 9px; font-size:12px}
+.bot-step-body{display:flex; flex-direction:column; gap:6px; padding:8px 12px 12px; border-top:1px solid var(--line)}
+.bot-field-label{font-size:12.5px; color:var(--fg-2); margin-top:4px}
+.bot-step-body .field{display:flex; gap:8px}
+.bot-step-body input[type="text"],.bot-step-body textarea,.bot-step-body select,.bot-btn-row input[type="text"],.bot-btn-row select,.bot-condition-row select{width:100%; min-width:0; padding:8px 10px; background:var(--input-bg); color:var(--fg); border:1px solid var(--line-2); border-radius:0; font:inherit; font-size:14px}
+.bot-step-body textarea{resize:vertical; min-height:62px; line-height:1.35}
+.bot-step-body input:focus,.bot-step-body textarea:focus,.bot-step-body select:focus,.bot-btn-row input:focus,.bot-btn-row select:focus{border-color:var(--accent); outline:none}
+.bot-buttons-editor{display:flex; flex-direction:column; gap:6px; padding:8px; background:var(--bg-2); border:1px solid var(--line)}
+.bot-btn-row{display:flex; gap:6px; align-items:center; flex-wrap:wrap}
+.bot-btn-row input[type="text"]{flex:1 1 140px}
+.bot-btn-row select{flex:1 1 180px}
+.bot-btn-row .btn{min-height:34px; padding:4px 9px; font-size:12px}
+.bot-condition-row{display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px}
+.bot-add-row{display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:10px; background:var(--bg-2); border:1px dashed var(--line-2)}
+.bot-add-row .btn{min-height:34px; padding:5px 10px; font-size:13px}
+.bubble-buttons{display:flex; flex-wrap:wrap; gap:6px; margin-top:8px}
+.bot-choice{padding:8px 12px; background:var(--accent); color:var(--accent-ink); border:1px solid transparent; border-radius:2px; font:inherit; font-size:13.5px; font-weight:600; cursor:pointer; text-align:left}
+.bot-choice:hover{filter:brightness(1.08)}
+@media (max-width:560px){.bot-condition-row{grid-template-columns:1fr}.bot-row-actions{width:100%;justify-content:flex-start}}
